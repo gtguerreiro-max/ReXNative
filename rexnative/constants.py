@@ -91,6 +91,39 @@ def texture_fetch_offset(T, swap):
     return None
 
 
+LWZ_R3_DEVICE = re.compile(r'^lwz r3,(\d+)\((r\d+)\)$')
+MR_FROM_R3 = re.compile(r'^mr (r\d+),r3$')
+LD_DEVICE = re.compile(r'^ld r\d+,(\d+)\((r\d+)\)$')
+
+
+def push_offset(T, make_space):
+    """Where the D3D device keeps its push pointer (the last written dword), from MakeSpace:
+    it returns it, `lwz r3,N(rD)` just before its `blr`, rD the device kept from r3. D3D
+    2.0.2135 (Geometry Wars: Retro Evolved): 0; 2.0.3529 (DOOM, XBLA): 40. None when not found."""
+    insns = T.funcs.get(make_space) if make_space else None
+    if not insns:
+        return None
+    dev = next((m.group(1) for _, t in insns[:12] for m in [MR_FROM_R3.match(t)] if m), None)
+    for i in range(len(insns) - 1, max(len(insns) - 8, 0), -1):
+        m = LWZ_R3_DEVICE.match(insns[i][1])
+        if m and m.group(2) == dev and int(m.group(1)) <= 64:
+            return int(m.group(1))
+    return None
+
+
+def dirty_masks_offset(T, draw_vertices):
+    """Where the D3D device's dirty masks start, from DrawVertices: it reads them first, `ld
+    rX,N(rD)` with rD the device kept from r3; the lowest N. 2.0.3529: 0 (five masks, the push
+    pointer after them at +40). None when not found."""
+    insns = T.funcs.get(draw_vertices) if draw_vertices else None
+    if not insns:
+        return None
+    dev = next((m.group(1) for _, t in insns[:12] for m in [MR_FROM_R3.match(t)] if m), None)
+    offs = [int(m.group(1)) for _, t in insns[:24] for m in [LD_DEVICE.match(t)]
+            if m and m.group(2) == dev and int(m.group(1)) <= 64]
+    return min(offs) if len(offs) >= 3 else None
+
+
 def bin_mask_offset(T):
     """The D3D device's bin mask offset: where the segment start reads the two words it writes
     after SET_BIN_MASK_LO / _HI (0xC0006000, 0xC0006100), `lwz rN,off(rDevice)` then

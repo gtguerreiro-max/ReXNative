@@ -167,14 +167,23 @@ def apply_stream_only(result, T, why):
     """game::kStreamOnly: no state is read from the device but its push pointer, and textures
     keep their fetch constant where this D3D's Swap says. D3D 2.0.2135: the push pointer at +0
     (the end of the segment at +8), the dirty masks from +16; its shader objects are not read
-    (ShaderLoad and ImmediateVs not hooked)."""
+    (ShaderLoad and ImmediateVs not hooked). D3D 2.0.3529 (DOOM, XBLA) keeps the push pointer at
+    +40, after five dirty masks from +0: both are read from the game's MakeSpace and DrawVertices
+    when found there (with 2135's at +0, the walk read a dirty mask and saw no stream: black)."""
     swap = result['functions'].get('Swap', {}).get('address')
     found = constants.texture_fetch_offset(T, swap)
     result['stream_only'] = {'texture_fetch': found or 16, 'texture_fetch_found': bool(found),
                              'why': why}
-    for name, target in (('dev.kPush', 0), ('dev.kDirtyMasks', 16)):
+    push = constants.push_offset(T, result['functions'].get('MakeSpace', {}).get('address'))
+    masks = constants.dirty_masks_offset(
+        T, result['functions'].get('DrawVertices', {}).get('address'))
+    for name, target, how in (
+            ('dev.kPush', 0 if push is None else push,
+             'stream-only: D3D 2.0.2135' if push is None else 'stream-only: MakeSpace returns it'),
+            ('dev.kDirtyMasks', 16 if masks is None else masks,
+             'stream-only: D3D 2.0.2135' if masks is None else 'stream-only: DrawVertices reads them')):
         row = result['offsets'].setdefault(name, {'ref': None, 'votes': 0, 'total': 0})
-        row.update(target=target, how='stream-only: D3D 2.0.2135')
+        row.update(target=target, how=how)
     for name in ('ShaderLoad', 'ImmediateVs'):
         row = result['functions'].setdefault(name, {})
         if row.get('address'):

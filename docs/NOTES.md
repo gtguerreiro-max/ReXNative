@@ -1076,6 +1076,16 @@ resolve may copy that far, and a tile's clear-after-copy waits for the other til
 host surface the first tile's clear wiped the columns 608-672 the second copies: a black band),
 issued after them as copy command 3 (kNull, the clears only). Title and menus then draw right.
 
+DOOM (XBLA) links D3D 2.0.3529, older than 4314 too, but its device is laid out as the later
+XDKs' at the front: five dirty masks from +0 and the push pointer at +40 (StartSegment writes
++40/+44/+48, MakeSpace returns `lwz r3,40(r31)`). Its stream-only layer kept 2135's push at +0,
+a dirty mask's word: the walk saw no stream (`inline draws: streams 0.0`), no draw and no
+resolve, and the whole picture was black ("no resolved image for the front buffer"). `adapt`
+now reads the push offset from MakeSpace's return (`constants.push_offset`) and the dirty
+masks' from DrawVertices' first `ld`s (`constants.dirty_masks_offset`), 2135's +0 and +16 when
+not found (Geometry Wars: the same values as before). Menus and gameplay then draw as on the
+Xenos plugin, 17 draws a frame.
+
 ## Memexport
 
 Memexport draws (shaders that write to memory) run with shared memory as a UAV
