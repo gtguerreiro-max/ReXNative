@@ -247,9 +247,14 @@ def cmd_project(a):
     rexglue = a.rexglue or os.environ.get('REXNATIVE_REXGLUE')
     if rexglue and not os.path.exists(rexglue):
         rexglue = None
-    if (a.discover or a.find_functions) and not rexglue:
+    if (a.discover or a.find_functions or a.functions_from) and not rexglue:
         sys.exit('rexglue.exe not found: pass --rexglue or set REXNATIVE_REXGLUE')
-    if a.build or a.discover or a.find_functions:
+    if a.functions_from:
+        added, _again = project.functions_from_logs(a.work, a.functions_from, rexglue, args)
+        print('%d functions added to hints.txt' % len(added))
+        if not added:
+            sys.exit(3)
+    elif a.build or a.discover or a.find_functions:
         if rexglue:  # branch targets in other functions become hints, codegen runs again
             project.build_fixing(a.work, rexglue, args, jobs=a.jobs)
         else:
@@ -539,7 +544,12 @@ def main(argv=None):
                         'codegen and the build run again')
     s.add_argument('--discover-seconds', type=int, default=40,
                    help='a run that lasts this long without a missing function ends --discover')
-    s.add_argument('--rexglue', help='rexglue.exe, for --discover (default: $REXNATIVE_REXGLUE)')
+    s.add_argument('--functions-from', nargs='+', metavar='LOG',
+                   help='each function these game logs report missing (a crash on the Deck) '
+                        'becomes a codegen hint, then codegen and the build run again (exit 3: '
+                        'nothing new to add)')
+    s.add_argument('--rexglue', help='rexglue.exe, for --discover and --functions-from (default: '
+                                     '$REXNATIVE_REXGLUE)')
     s.set_defaults(fn=cmd_project)
     s = sub.add_parser('survey', parents=[lang_opt], help='table of the games prepared in --work')
     s.add_argument('--work', required=True)

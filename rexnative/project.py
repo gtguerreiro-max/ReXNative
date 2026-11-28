@@ -1049,6 +1049,46 @@ MISSING = [re.compile(r'No function registered at ([0-9A-Fa-f]{8})'),
            re.compile(r'Unresolved call from 0x[0-9A-Fa-f]+ to 0x([0-9A-Fa-f]{8})')]
 
 
+def missing_in_logs(paths):
+    """The guest addresses the logs say the game reached without a function there (MISSING), in
+    the order they came."""
+    found = []
+    for path in paths:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        for pat in MISSING:
+            for m in pat.finditer(text):
+                a = int(m.group(1), 16)
+                if a not in found:
+                    found.append(a)
+    return found
+
+
+def functions_from_logs(work, logs, rexglue, build_args, log=print):
+    """Each function a log of the game reports missing (a crash on the Deck, a player's run)
+    becomes a hint, then codegen and the build run again: discover's round without running the
+    game. Returns (added, again): `again` are addresses already hints (codegen dropped them as
+    starts), which another codegen run does not change."""
+    from . import prepare
+    work = os.path.abspath(work)
+    found = missing_in_logs(logs)
+    hints = prepare._hints(work)
+    new = [a for a in found if a not in hints]
+    again = [a for a in found if a in hints]
+    if again:
+        log('%s: already hints, not kept as function starts by codegen: %s' % (
+            manifest_name(work), ', '.join('%08X' % a for a in again)))
+    if not new:
+        log('%s: no new missing function in %s' % (manifest_name(work), ', '.join(logs)))
+        return [], again
+    log('%s: missing in the logs: %s' % (manifest_name(work), ', '.join('%08X' % a for a in new)))
+    for a in new:
+        hints[a] = 0
+    _write_hints(work, hints)
+    _codegen_and_build(work, manifest_name(work), rexglue, build_args, log)
+    return new, again
+
+
 def discover(work, rexglue, build_args, rounds=30, seconds=40, log=print):
     """Runs the game windowed, adds each function it reports missing to hints.txt, runs codegen
     and builds again, until a run lasts `seconds` without one (or `rounds` runs). Returns the

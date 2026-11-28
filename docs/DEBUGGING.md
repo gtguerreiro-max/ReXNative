@@ -31,6 +31,8 @@ ReXNative Manager's tests run stock too.
 | Which draw | `live.ps1 debug "<mask> 0 <from> <to>"`, `snap`, `drawlog` | skip a range of draws, the targets after a draw, a frame's draws as text |
 | The renderer faulted | the log's `the fault was caught` line | the address read and the code's offset in the executable (its `.map`) |
 | A device removed, a validation error | `--rexnative_dred`, `--rexnative_d3d12_debug` with `--gpu.d3d12.debug=true` | the driver's and the debug layer's account |
+| The game crashed and only its log is left (a player's, the Deck's) | `python scripts\crash_card.py <log>` | the crash report, the errors of the seconds before it told once each, and a class (a missing function, the GPU, a drive not mounted, a null read) |
+| Functions missing in a log | `python -m rexnative project <work> --functions-from <log>` | each address becomes a hint, then codegen and the build run again, without running the game |
 
 ## RenderDoc
 
@@ -392,6 +394,37 @@ each (the 131k context through `iniciar-bonsai.bat`): the 44 and 55 glitch frame
 game's sword swings and hit sparks, which they were, and no change asked of the renderer. The
 trace of one, played on the PC (`--play`), drew the Deck's frames to within 0.01 of their tiles.
 No draw was skipped in those 17.6 s: the level's pipelines had compiled before them.
+
+A local model's answer has two fields for whoever acts on it next: `action` (`none`: nothing in
+the renderer to fix, the game's own effect or a test; `setting`: a setting the report names is the
+thing to try, in `setting`; `code`) and `brief` (where to start, for the engineer or the stronger
+model that fixes it). The ReXNative Manager reads them before it calls Claude on a report.
+
+### A crash from its log
+
+`python scripts\crash_card.py <log> [--out <folder>]` writes `crash.md` (under ~1500 tokens) and
+`crash.json` from a game log, without the game: the crash report's exception, its guest address
+and thread, the backtrace past the exception handler; the critical, error and warning lines of the
+10 s before it, each told once with how many times it came; the last info lines (what the game was
+doing); and a class from fixed rules: `missing_function` (with the addresses), `gpu` (the device
+removed or hung), `mount` (a drive the title opens that is not there), `null_read`, `fault`,
+`assert`, or `no_report` (the log ends without one: a freeze, a quit). `triage_llm.py <folder>
+--crash` hands the card to the local model, which answers with the cause, the lines that show it,
+where the fix goes, an `action` (`functions`, `none`, `code`) and a `brief`. Three Deck crashes of
+2026-11 read this way: Forza Horizon's (a `cache:` drive the runtime did not mount, the card's
+class `mount`; fixed by mounting one), Forza Motorsport 4's (`gpu`: the device removed at the
+first race), Renegade Ops' (`null_read`: the guest read address 0 just after the game failed
+to open its menus' and levels' files under `dropzone\`). Bonsai 2.5 read each card in 15 to 35 s:
+the `cache:` drive, the missing function, the GPU hang (its lead there, an index buffer, was not
+the fault). The card and the model's reading in front of Claude, on Forza Horizon's crash from the
+commit before its fix (Claude Opus, high effort, a history without the later fix, stopping at the
+edit): 20 turns, 169 s and $0.73 of usage, against 44 turns, 332 s and $1.41 with the log alone.
+
+A missing function is the one a log fixes by itself: `python -m rexnative project <work>
+--functions-from <log>` adds each address the log reports to hints.txt, runs codegen and builds
+again (discover's round, without running the game); an address that was already a hint (codegen
+did not keep it as a start) is said and not tried again, and the exit code is 3 when nothing was
+added.
 
 ## On the Steam Deck
 

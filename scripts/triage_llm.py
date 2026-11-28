@@ -4,12 +4,16 @@ class points to, picked by this script (the model reads no logs, pictures or fil
 
     python scripts/triage_llm.py <snapshot folder> [--url http://127.0.0.1:8081/v1] [--model inkling]
                                  [--effort none|low|medium|high|max] [--timeout 1800]
+    python scripts/triage_llm.py <folder with crash.md> --crash ...   (a crash card, crash_card.py)
 
 Calls an OpenAI-compatible server directly (llama.cpp's llama-server; no agent harness, so a
 time-out leaves nothing running), once. Made for Inkling 2 Mini: its chat template's
 reasoning_effort (low by default here: none still thinks, and longer at temperature 1), and the
-sampling Thinking Machines evaluates it at (docs/DEBUGGING.md has what it did on real reports). Writes triage-llm.json (the answer, the time it took and
-the tokens) and triage-llm.md beside triage.md, and prints the answer. The model and a running
+sampling Thinking Machines evaluates it at (docs/DEBUGGING.md has what it did on real reports).
+The answer's "action" (none, setting, code; a crash's: functions, none, code) and "brief" (where
+to start) are for whoever acts on it next: the ReXNative Manager, before it calls a stronger
+model. Writes triage-llm.json (the answer, the time it took and the tokens) and triage-llm.md
+beside triage.md (crash-llm.* beside crash.md), and prints the answer. The model and a running
 game cannot share a 16 GB GPU: triage (and its --play) first, then this.
 """
 import argparse
@@ -104,10 +108,18 @@ Answer with one JSON object and nothing else:
  "fix": "the change to make, in a few sentences: what to do instead, and its cost",
  "patch": "a unified diff against the code shown, or an empty string when unsure",
  "check": ["how to check the fix: a flag, a command, what to look for"],
- "confidence": "high, medium or low"
+ "confidence": "high, medium or low",
+ "action": "none, setting or code",
+ "setting": "the flags to try, or an empty string",
+ "brief": "two to four sentences for the engineer who will fix it: where to start, what to check first"
 }}
 Name only files and functions that appear in the code below (or none when there is no code).
 At most 3 draws (the ones the glitch frames point to), 3 code entries and 4 checks.
+"action": "none" when nothing in the renderer needs fixing (the game's own effect or animation,
+draws left out on purpose by a test, nothing found); "setting" when a setting the report names is
+the thing to try first (put its flags, as the report writes them, in "setting"); "code" when the
+renderer's code must change. "brief" is read by the engineer who fixes it next, with the report:
+say where to start, not what the report already says.
 
 === triage.md
 {report}
@@ -165,8 +177,59 @@ SCHEMA = {
         'patch': {'type': 'string'},
         'check': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string'}},
         'confidence': {'type': 'string', 'enum': ['high', 'medium', 'low']},
+        'action': {'type': 'string', 'enum': ['none', 'setting', 'code']},
+        'setting': {'type': 'string'},
+        'brief': {'type': 'string'},
+        # Only with --images (PICTURES asks for it); optional, so the grammar allows it.
+        'pictures': {'type': 'array', 'maxItems': 3, 'items': {
+            'type': 'object',
+            'properties': {'file': {'type': 'string'}, 'seen': {'type': 'string'},
+                           'fault': {'type': 'boolean'}, 'why': {'type': 'string'}},
+            'required': ['file', 'seen', 'fault', 'why']}},
     },
-    'required': ['cause', 'draws', 'code', 'fix', 'patch', 'check', 'confidence'],
+    'required': ['cause', 'draws', 'code', 'fix', 'patch', 'check', 'confidence', 'action',
+                 'setting', 'brief'],
+}
+
+CRASH_PROMPT = """You help debug ReXNative, a native Direct3D 12 renderer and runtime for Xbox 360 games
+recompiled with ReXGlue (the game's PowerPC code is translated to C++ ahead of time; the Xbox kernel
+and GPU are emulated or replaced). A game crashed or stopped for a player. A script read its log
+and wrote the card below: the crash report, the errors and warnings of the seconds before it (each
+told once, with how many times it came), what the game was doing, and a class from fixed rules.
+Check the class against the lines.
+
+Answer with one JSON object and nothing else:
+{{
+ "cause": "the cause in one or two sentences, from the card's lines",
+ "evidence": ["the lines of the card that show it, a few words each"],
+ "where": "where the fix goes: the runtime part (a drive, a kernel call, the renderer, codegen's function starts) and, when the card names them, files or functions",
+ "action": "functions, none or code",
+ "brief": "two to four sentences for the engineer who will fix it: where to start, what to check first",
+ "check": ["how to check the fix"],
+ "confidence": "high, medium or low"
+}}
+"action": "functions" when the cause is only code that codegen did not make a function of (the card
+lists the addresses: they become hints and codegen runs again); "none" when nothing can be fixed in
+ReXNative (the player quit, a file of the game itself is missing from the dump); "code" otherwise.
+Warnings that come hundreds of times and long before the crash are usually noise; an error just
+before it usually is not. At most 4 evidence lines and 3 checks.
+
+=== crash.md
+{card}
+"""
+
+CRASH_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'cause': {'type': 'string'},
+        'evidence': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string'}},
+        'where': {'type': 'string'},
+        'action': {'type': 'string', 'enum': ['functions', 'none', 'code']},
+        'brief': {'type': 'string'},
+        'check': {'type': 'array', 'maxItems': 3, 'items': {'type': 'string'}},
+        'confidence': {'type': 'string', 'enum': ['high', 'medium', 'low']},
+    },
+    'required': ['cause', 'evidence', 'where', 'action', 'brief', 'check', 'confidence'],
 }
 
 
@@ -190,6 +253,15 @@ false, "why": "short"}}], and let it weigh on "cause" and "confidence".
 """
 
 
+NOTE = """
+=== the player's report
+The player wrote, in their own words (perhaps not in English): "{note}". The script above looked
+only at the frames and the log, not at this. If what they describe is not what the report found
+(a steady fault, a sound, the controls, a slowdown, a place the journal does not reach), say so in
+"cause", lower "confidence" and choose "code": the engineer reproduces it.
+"""
+
+
 def content_with_pictures(prompt, files):
     """The user message: the prompt, then each picture (a data URI, as OpenAI's image_url)."""
     parts = [{'type': 'text', 'text': prompt}]
@@ -201,7 +273,7 @@ def content_with_pictures(prompt, files):
     return parts
 
 
-def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=False, pictures=()):
+def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=None, pictures=()):
     # Inkling 2's chat template takes reasoning_effort (a level or 0.0-0.99, default high = 0.9)
     # and puts it in a system message of its own; `none` (0.0) still thinks a little. Sampling as
     # Thinking Machines evaluates it and Unsloth recommends: temperature 1, top-p 1, top-k 0,
@@ -213,7 +285,7 @@ def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=False,
     body.update(sampling)
     if schema:
         body['response_format'] = {'type': 'json_schema',
-                                   'json_schema': {'name': 'triage', 'schema': SCHEMA}}
+                                   'json_schema': {'name': 'triage', 'schema': schema}}
     req = urllib.request.Request(url.rstrip('/') + '/chat/completions', data=json.dumps(body).encode(),
                                  headers={'Content-Type': 'application/json'})
     t0 = time.time()
@@ -263,25 +335,44 @@ def main():
                     help='its thinking and answer together (Inkling at medium effort thought past '
                          '21,000 tokens and 20 minutes without answering)')
     ap.add_argument('--tag', default='', help='suffix of the output files (comparing runs)')
+    ap.add_argument('--note', default='',
+                    help='what the player said they saw (in a report): the model weighs the '
+                         'report against it')
+    ap.add_argument('--crash', action='store_true',
+                    help='the folder holds a crash card (crash.md, scripts/crash_card.py) instead of '
+                         'a triage: the model says the cause, where the fix goes and what to do')
     a = ap.parse_args()
     prof = PROFILES[a.profile or next((k for k in PROFILES if k in a.model.lower()), 'inkling')]
     a.effort = a.effort or prof['effort']
     a.sampling = a.sampling or prof['sampling']
     a.max_tokens = a.max_tokens or prof['max_tokens']
-    report_path = os.path.join(a.snapshot, 'triage.md')
-    meta_path = os.path.join(a.snapshot, 'triage.json')
-    if not os.path.exists(report_path):
-        raise SystemExit('no triage.md: run scripts/triage.py first')
-    report = open(report_path, encoding='utf-8').read()
-    cls = json.load(open(meta_path, encoding='utf-8'))['verdict']['class'] if os.path.exists(meta_path) else 'image'
-    prompt = PROMPT.format(report=report, code=code_for(cls, a.wide))
-    pictures = sorted(glob.glob(os.path.join(a.snapshot, 'triage-f*.png')))[:3] if a.images else []
-    if pictures:
-        prompt += PICTURES.format()
+    pictures = []
+    if a.crash:
+        card_path = os.path.join(a.snapshot, 'crash.md')
+        meta_path = os.path.join(a.snapshot, 'crash.json')
+        if not os.path.exists(card_path):
+            raise SystemExit('no crash.md: run scripts/crash_card.py <log> --out <folder> first')
+        cls = json.load(open(meta_path, encoding='utf-8'))['class'] if os.path.exists(meta_path) else 'fault'
+        prompt = CRASH_PROMPT.format(card=open(card_path, encoding='utf-8').read())
+        schema = CRASH_SCHEMA if a.schema else None
+    else:
+        report_path = os.path.join(a.snapshot, 'triage.md')
+        meta_path = os.path.join(a.snapshot, 'triage.json')
+        if not os.path.exists(report_path):
+            raise SystemExit('no triage.md: run scripts/triage.py first')
+        report = open(report_path, encoding='utf-8').read()
+        cls = json.load(open(meta_path, encoding='utf-8'))['verdict']['class'] if os.path.exists(meta_path) else 'image'
+        prompt = PROMPT.format(report=report, code=code_for(cls, a.wide))
+        pictures = sorted(glob.glob(os.path.join(a.snapshot, 'triage-f*.png')))[:3] if a.images else []
+        if pictures:
+            prompt += PICTURES.format()
+        schema = SCHEMA if a.schema else None
+    if a.note.strip():
+        prompt += NOTE.format(note=' '.join(a.note.split())[:800])
     content, reasoning, finish, usage, timings, secs = ask(a.url, a.model, prompt, a.effort, a.timeout,
                                                           a.max_tokens, sampling_of(a.sampling),
-                                                          a.schema, pictures)
-    out = {'class': cls, 'model': a.model, 'effort': a.effort, 'sampling': a.sampling,
+                                                          schema, pictures)
+    out = {'class': cls, 'crash': a.crash, 'model': a.model, 'effort': a.effort, 'sampling': a.sampling,
            'wide': a.wide, 'max_tokens': a.max_tokens, 'schema': a.schema,
            'pictures': [os.path.basename(f) for f in pictures],
            'seconds': round(secs, 1), 'finish': finish,
@@ -293,7 +384,7 @@ def main():
         out['answer'] = None
         out['error'] = 'not JSON: %s' % e
         out['raw'] = content[-4000:]
-    stem = os.path.join(a.snapshot, 'triage-llm' + (('-' + a.tag) if a.tag else ''))
+    stem = os.path.join(a.snapshot, ('crash-llm' if a.crash else 'triage-llm') + (('-' + a.tag) if a.tag else ''))
     with open(stem + '.json', 'w', encoding='utf-8') as f:
         json.dump(out, f, indent=1)
     with open(stem + '.md', 'w', encoding='utf-8') as f:
