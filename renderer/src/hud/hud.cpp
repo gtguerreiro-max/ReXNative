@@ -431,7 +431,7 @@ std::vector<Option> MakeOptions() {
                  return Assignments{{"rexnative_dlss5_look", v, true}};
                },
                nullptr,
-               "Cinematic: realistic games. Cinematic, 2 passes: racing and realistic, heavier. "
+               "Cinematic: realistic games and racing. Cinematic, 2 passes: more change, twice the cost. "
                "Natural: nearer the game's colours. Stylized: cartoon or painterly 3D, its hues "
                "kept. Cel-shaded / 2D: gentle, flat colours kept. Strong: the most change.",
                NvidiaGpu});

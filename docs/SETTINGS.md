@@ -121,10 +121,14 @@ well, from the next frame (it waited for a restart before).
   strength (0 keeps the game's hues) on the finished image too. The network is
   `rexnative.dlss5_preset = 1`, the full one (NOTES.md, DLSS 5: what the model is given).
   `project` gives each game the look that suits it (`rexnative/dlss5.py`:
-  cel-shaded, anime and 2D games get Cel-shaded, cartoon and painterly 3D Stylized, racing two
-  passes, realistic games Cinematic), after the modding community's findings (the Cinematic
-  style and two passes on old console games; cel-shaded art only sharpened; a colour strength of
-  0 keeps the game's hues).
+  cel-shaded, anime, 2D and abstract games get Cel-shaded, cartoon and painterly 3D Stylized,
+  realistic games and racing Cinematic), after the modding community's findings (the Cinematic
+  style on old console games; cel-shaded art only sharpened; a colour strength of 0 keeps the
+  game's hues) and tests on the finished image (one pass there changes as much as two did on the
+  scene, and the second stained dark scenes). It marks its pick in the settings file (`# dlss5_look
+  picked by rexnative: ...`): a later `project` replaces a look that is still its pick when the
+  pick changes, and keeps one the player chose. With DLSS 5 on, the upscaler is DLSS even where
+  the game's upscaler is FSR (DLSS 5 runs inside DLSS), FSR where DLSS does not run.
   Its speed (`rexnative.dlss5_reuse`: 0 every frame, 1 every 2nd, 2 every 3rd) runs the model
   on fewer frames: a frame between carries the last change along the scene's motion, rejected
   where the depth disagrees or where the game's picture there does not match the one it came from

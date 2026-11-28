@@ -12,7 +12,9 @@
 // their transfer, the strength of the change (the finished image's composition: the change in
 // stops times it; the scene's: its luminance ratio to that power).
 //   cinematic   the default for realistic games: Cinematic, 1 pass, the model's light and colour.
-//   cinematic2  realistic games and racing, two passes at 0.8 of the size (the PS2 sweet spot).
+//   cinematic2  two passes at 0.8 of the size (the PS2 sweet spot on the HDR scene). On the
+//               finished image one pass changes as much, and the second greyed Forza Horizon's
+//               sunlight and stained The Bureau's dark street: no game's pick now.
 //   natural     Natural style, two thirds of the model's colour: closer to the game's grade.
 //   stylized    stylized 3D (cartoon, painterly, fantasy): weaker, the game's own hues kept.
 //   cel         cel-shaded, anime and 2D art: gentle detail and light, flat colours kept, steadier.

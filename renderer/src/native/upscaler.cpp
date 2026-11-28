@@ -269,15 +269,22 @@ bool Upscaler::Initialize(ID3D12Device* device) {
   const double scale = Dlss::RenderScale(mode_);
   max_width_ = RenderExtent(int32_t(std::lround(OutputWidth() * scale)), OutputWidth());
   max_height_ = RenderExtent(int32_t(std::lround(OutputHeight() * scale)), OutputHeight());
-  // DLSS where it runs, FSR otherwise (or as asked).
+  // DLSS where it runs, FSR otherwise (or as asked). DLSS 5 runs inside DLSS: with it on, DLSS
+  // even where FSR was chosen (Overlord II's FSR left DLSS 5 doing nothing, without a word), FSR
+  // where DLSS does not run.
   const bool for_dlss5 = OnlyForDlss5();
-  const std::string want = for_dlss5 ? std::string("dlss") : REXCVAR_GET(rexnative_upscaler_backend);
+  const std::string asked = REXCVAR_GET(rexnative_upscaler_backend);
+  const bool dlss5 = NeuralPass::Requested();
+  const std::string want = dlss5 ? std::string("dlss") : asked;
   if (want != "fsr" && dlss_.Initialize(device_)) {
     backend_ = Backend::kDlss;
     if (for_dlss5)
       REXLOG_INFO("ReXNative upscaler: on for DLSS 5 (--rexnative_upscaler is off), as DLAA at "
                   "the game's resolution");
-  } else if (want == "dlss") {
+    else if (dlss5 && asked == "fsr")
+      REXLOG_INFO("ReXNative upscaler: DLSS instead of FSR while DLSS 5 is on (it runs inside "
+                  "DLSS)");
+  } else if (want == "dlss" && (for_dlss5 || asked == "dlss")) {
     REXLOG_ERROR("ReXNative upscaler: DLSS unavailable ({})",
                  for_dlss5 ? "DLSS 5 needs it" : "--rexnative_upscaler_backend=dlss");
     return false;

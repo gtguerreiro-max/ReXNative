@@ -869,6 +869,12 @@ void NativeRenderer::BeginFrameModules() {
     if (!upscaler_on_) antialiasing_requested_.store(true, std::memory_order_relaxed);
     REXLOG_INFO("ReXNative DLSS 5: turned on at frame {}", frame_index_);
   }
+  // Turned on over an FSR upscaler (the game's choice): made again, on DLSS (Upscaler::Initialize).
+  const bool dlss5_on = NeuralPass::Requested();
+  if (dlss5_on && !dlss5_was_on_ && upscaler_on_ && upscaler_ &&
+      upscaler_->backend() != Upscaler::Backend::kDlss)
+    antialiasing_requested_.store(true, std::memory_order_relaxed);
+  dlss5_was_on_ = dlss5_on;
   if (antialiasing_requested_.exchange(false, std::memory_order_relaxed)) {
     ReadSceneMsaa();
     // The upscaler takes its sizes when it is made (Upscaler::Initialize); its resources may be

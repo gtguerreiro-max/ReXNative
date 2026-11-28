@@ -1304,6 +1304,19 @@ power, in stops) and its colour (the ratio of the luminance keeps the game's hue
 strength 1.5 gave the car reflections of the sky and the cliff and gravel their detail, with
 the HUD as the game drew it; two passes at strength 2 overdid it (a magenta cliff).
 
+The looks on the finished image (frame traces of Forza Horizon, The Bureau, Overlord II; the mean
+change against DLSS 5 off, in levels of 255): Cinematic 4.6-7.2, Cinematic with two passes
+8.2-13.8, Natural 6.6-9.7, Stylized 2-3, Cel-shaded 1-2, Strong 7-12. Natural kept Forza's warm
+light where Cinematic greyed it, but stained The Bureau's dark red street purple, as two passes
+did; Strong tinted Forza's car green and dulled Overlord's lava. Cinematic in one pass was the
+cleanest everywhere, so it is the realistic games' and the racing games' pick now (racing had two
+passes), and Stylized and Cel-shaded stay gentle. The composition keeps the game's hue in pixels
+near black (the colour strength falls to 0 below a luminance of 0.04, from 0.2 up in full: the
+model's hue there is noise a channel's ratio blows up), which took little of The Bureau's stain:
+that is the Natural style's own colour. Overlord II's upscaler is FSR (its settings), and DLSS 5,
+which runs inside DLSS, did nothing there without a word: with DLSS 5 on the upscaler is DLSS
+now, and turning DLSS 5 on in the HUD over an FSR upscaler makes it again on DLSS.
+
 ## A stencil reference for each face
 
 Xenos has a stencil reference for back faces (`RB_STENCILREFMASK_BF`, with

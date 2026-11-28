@@ -147,15 +147,21 @@ void compose_main(uint2 p : SV_DispatchThreadID) {
     // at most max_ratio either way, so a dark pixel cannot turn into a bright colour (the
     // flashes of blue seen on the player's car's dark rear window). The ratio of the luminance
     // instead keeps the game's hue (colour 0); the strength scales it in stops.
+    // Near black the model's hue is noise that a channel's ratio blows up (purple floors in The
+    // Bureau's dark street): there the game's hue, the change in luminance alone (the community
+    // forks' luminance floor).
+    float lb = dot(b, kLuma), ln = dot(n, kLuma);
     float3 rc = (n + 0.02) / (b + 0.02);
-    float rl = (dot(n, kLuma) + 0.02) / (dot(b, kLuma) + 0.02);
-    float3 r = pow(max(lerp(float3(rl, rl, rl), rc, saturate(colour)), 1e-4), strength);
+    float rl = (ln + 0.02) / (lb + 0.02);
+    float k = saturate(colour) * smoothstep(0.04, 0.2, max(lb, ln));
+    float3 r = pow(max(lerp(float3(rl, rl, rl), rc, k), 1e-4), strength);
     r = clamp(r, 1.0 / max_ratio, max_ratio);
     o = c.rgb * r;
   } else {
     float3 d = n - b;
     float dl = dot(d, kLuma);
-    o = c.rgb + strength * lerp(float3(dl, dl, dl), d, saturate(colour));
+    float k = saturate(colour) * smoothstep(0.04, 0.2, max(dot(b, kLuma), dot(n, kLuma)));
+    o = c.rgb + strength * lerp(float3(dl, dl, dl), d, k);
   }
   dst[p] = float4(max(o, 0.0), c.a);
 }

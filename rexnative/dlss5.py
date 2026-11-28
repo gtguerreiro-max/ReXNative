@@ -2,10 +2,20 @@
 the game's settings by `project` (the settings HUD changes it, and a choice made there stays).
 
 The pick: a game checked by eye (KNOWN, by title id), else a word of its name (KEYWORDS: the
-cel-shaded, anime and 2D games, stylized 3D, racing), else cinematic, the look for realistic
-games. Looks, from the gentlest: cel (cel-shaded, anime, 2D: flat colours kept), stylized (cartoon
-and painterly 3D: hues kept), natural, cinematic, cinematic2 (two passes: racing, after the
-modding community's PS2 tests), strong.
+cel-shaded, anime, 2D and abstract games, stylized 3D, racing), else cinematic, the look for
+realistic games. Looks, from the gentlest: cel (cel-shaded, anime, 2D: flat colours kept),
+stylized (cartoon and painterly 3D: hues kept), natural, cinematic, cinematic2 (two passes),
+strong.
+
+Since 2026-11-28 DLSS 5 runs on the finished image (rexnative.dlss5_stage auto), with the full
+network: there one Cinematic pass changed as much as two did on the HDR scene, and the second pass
+greyed Forza Horizon's sunlight and stained The Bureau's dark street purple (Natural did too),
+so racing games take Cinematic now, not Cinematic with two passes (docs/NOTES.md, DLSS 5: what the
+model is given).
+
+The pick written into a settings file is marked (PICK_NOTE, the comment above the key): `project`
+replaces a look that is still its own earlier pick when the pick changes, and leaves one the player
+chose.
 """
 import json
 import os
@@ -29,11 +39,19 @@ KNOWN = {
     '434D07D5': 'stylized',    # Overlord: storybook fantasy
     '434D0809': 'stylized',    # Overlord II
     '4D5307F1': 'stylized',    # Fable II: painterly fantasy
-    '545407F8': 'cinematic2',  # Midnight Club: Los Angeles: racing
+    '545407F8': 'cinematic',   # Midnight Club: Los Angeles: racing
     '465307E4': 'cinematic',   # Dark Souls II
     '4D5309B1': 'cinematic',   # Halo: Combat Evolved Anniversary
     '584109C2': 'cinematic',   # Perfect Dark (XBLA)
     '54540859': 'cinematic',   # Top Spin 4
+    # 2026-11-28, by their art (a realistic look had been picked for them):
+    '43430817': 'stylized',    # Asura's Wrath: anime 3D
+    '58410822': 'cel',         # Darwinia: abstract polygons and sprites
+    '584107ED': 'cel',         # Geometry Wars: Retro Evolved: neon vectors
+    '58411453': 'cel',         # Geometry Wars 3: Dimensions: neon vectors
+    '58410A95': 'stylized',    # Iron Brigade: cartoon steampunk
+    '58410A34': 'stylized',    # Crazy Taxi: saturated arcade
+    '58410B5D': 'stylized',    # Burnout Crash: saturated arcade (was 'crash', meant for Crash Bandicoot)
 }
 
 # Words of a game's name (lower case) -> look; the first list that matches wins.
@@ -48,11 +66,13 @@ KEYWORDS = [
              'mystara', 'contra', 'outland', 'trials', 'mark of the ninja', 'fez']),
     ('stylized', ['overlord', 'orcs must die', 'minecraft', 'diablo', 'fable', 'viva pinata',
                   'banjo', 'kameo', 'brothers', 'double dragon', 'minigolf', 'plants vs',
-                  'torchlight', 'trine', 'lego', 'ratchet', 'spyro', 'crash', 'psychonauts',
+                  'torchlight', 'trine', 'lego', 'ratchet', 'spyro', 'crash bandicoot',
+                  'psychonauts',
                   'costume quest', 'brutal legend', 'bionic commando rearmed', 'world of warcraft',
                   'darksiders', 'kingdom hearts', 'dishonored', 'team fortress', 'portal',
                   'mirror\'s edge', 'alice', 'splosion', 'raskulls', 'peggle']),
-    ('cinematic2', ['midnight club', 'forza', 'need for speed', 'burnout', 'project gotham',
+    ('cel', ['geometry wars', 'darwinia', 'asteroids', 'pac-man', 'space invaders']),
+    ('cinematic', ['midnight club', 'forza', 'need for speed', 'burnout', 'project gotham',
                     'dirt', 'grid', 'ridge racer', 'test drive', 'split/second', 'blur',
                     'motorstorm', 'f1 20', 'gran turismo', 'race driver', 'colin mcrae', 'nascar',
                     'motogp', 'pure', 'sega rally', 'hot pursuit', 'driver: san francisco']),
@@ -78,19 +98,34 @@ def look_for(work):
     return 'cinematic', 'the default (realistic)'
 
 
-def apply(work, settings_files, log=print):
-    """Sets [rexnative] dlss5_look in each settings file that has none (a look the player chose in
-    the HUD stays); returns the look."""
+PICK_NOTE = '# dlss5_look picked by rexnative: %s'
+_NOTE_RE = re.compile(r'(?m)^# dlss5_look picked by rexnative: ([a-z0-9]+)\r?\n')
+_LOOK_RE = re.compile(r'(?m)^\s*dlss5_look\s*=\s*"([^"]*)"')
+
+
+def set_look(text, look):
+    """text with [rexnative] dlss5_look = look, marked as the tool's pick (PICK_NOTE above it)."""
     from .deck import toml_set
+    text = _NOTE_RE.sub('', text)
+    text = toml_set(text, 'rexnative', 'dlss5_look', '"%s"' % look)
+    return re.sub(r'(?m)^(\s*dlss5_look\s*=)', (PICK_NOTE % look).replace('\\', '\\\\') + '\n\\1',
+                  text, count=1)
+
+
+def apply(work, settings_files, log=print):
+    """Sets [rexnative] dlss5_look in each settings file: where it has none, or where the look there
+    is still this tool's earlier pick (PICK_NOTE) and the pick changed. A look the player chose in
+    the HUD stays. Returns the look."""
     look, why = look_for(work)
     for path in settings_files:
         if not os.path.exists(path):
             continue
         text = open(path, encoding='utf-8').read()
-        if re.search(r'(?m)^\s*dlss5_look\s*=', text):
+        m = _LOOK_RE.search(text)
+        note = _NOTE_RE.search(text)
+        if m and not (note and note.group(1) == m.group(1) and m.group(1) != look):
             continue
-        text = toml_set(text, 'rexnative', 'dlss5_look', '"%s"' % look)
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(text)
+            f.write(set_look(text, look))
     log('%s: DLSS 5 look %s (%s)' % (os.path.basename(os.path.normpath(work)), look, why))
     return look
