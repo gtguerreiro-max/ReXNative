@@ -386,6 +386,13 @@ its neighbours', as the game's own or draws the hooks did not see, to be told ap
 log of a replay there (23 s). No draw was skipped or failed in either. Pictures are made for the
 first three glitch frames that the thumbnails (the last 150 frames) still hold.
 
+The same on the Steam Deck (its own settings, headless through `live.sh`, a first run): two
+snapshots in the first level brought to the PC, the triage, then Bonsai with the pictures in 55 s
+each (the 131k context through `iniciar-bonsai.bat`): the 44 and 55 glitch frames called the
+game's sword swings and hit sparks, which they were, and no change asked of the renderer. The
+trace of one, played on the PC (`--play`), drew the Deck's frames to within 0.01 of their tiles.
+No draw was skipped in those 17.6 s: the level's pipelines had compiled before them.
+
 ## On the Steam Deck
 
 `python scripts\deck_drive.py <work>\<game> <label> "<at>:<item>,..." <end> [flags]` starts an

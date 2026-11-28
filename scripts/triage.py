@@ -778,7 +778,10 @@ def write_report(path, r):
                 L.append('- frame %d against the journal\'s: mean %.2f, max %.1f%s' % (
                     a['frame'], a['mean'], a['max'],
                     ', apart at %s (%d tiles)' % (a['where'], a['tiles_apart']) if a['where'] else ''))
-            if against and max(a['mean'] for a in against) < 4:
+            if against and max(a['mean'] for a in against) < 0.5:
+                L.append('Reading: the same picture as on the machine that took it: this PC draws '
+                         'these frames as it did, and the trace is the loop to work in.')
+            elif against and max(a['mean'] for a in against) < 4:
                 L.append('Reading: the same picture as on the machine that took it, but for small '
                          'differences all over (its settings: the upscaler, anti-aliasing; its GPU).')
             elif against and max(a['mean'] for a in against) > 8:
