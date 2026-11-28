@@ -375,6 +375,17 @@ taken): 78 to 101 tokens a second, the same four right in 15 to 39 s, 64 s with 
 (15.6 GB of the GPU with 131072 tokens of context and a q8_0 KV cache). That is the setup to use;
 the answers still sometimes leave out a field (`--schema` holds them to the form).
 
+`--images` hands the model the triage's pictures of its glitch frames (Bonsai 2.5 sees them through
+its mmproj, kept on the CPU with `--no-mmproj-offload`). A game the tools had not seen, Castle
+Crashers (2026-11-28, a first run without its pipeline cache, a snapshot in the menus and one in
+the first level), all with Bonsai: in the level the tiles found 59 glitch frames with no fault
+counted, two-frame flashes where the hero is; Bonsai looked at the three pictures, called each the
+game's own animation (a sword swing's arc, a pose) and advised no change, which they were (113 s).
+In the menus it read 14 shown frames with no draw between frames with draws, and a draw list unlike
+its neighbours', as the game's own or draws the hooks did not see, to be told apart with a draw
+log of a replay there (23 s). No draw was skipped or failed in either. Pictures are made for the
+first three glitch frames that the thumbnails (the last 150 frames) still hold.
+
 ## On the Steam Deck
 
 `python scripts\deck_drive.py <work>\<game> <label> "<at>:<item>,..." <end> [flags]` starts an

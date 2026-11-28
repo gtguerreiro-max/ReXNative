@@ -747,6 +747,11 @@ def write_report(path, r):
     if r['slow']:
         L.append('Slow frames (over %.0f ms): %s.' % (max(2.5 * s['median_ms'], s['median_ms'] + 20),
                                                      frame_list([x['frame'] for x in r['slow']])))
+    if r.get('empty'):
+        e = r['empty']
+        L.append('Frames with no draw between frames with draws (the game presented without drawing, '
+                 'or its draws did not reach the renderer): %d, %d of them shown: %s.' % (
+                     len(e), sum(1 for x in e if x['shown']), frame_list([x['frame'] for x in e])))
     ts = r.get('test_skips')
     if ts:
         L.append('')
@@ -972,11 +977,19 @@ def triage(snap, args):
     report['events'] = group_events(events)
     report['odd_lists'] = odd
     report['slow'] = slow
+    report['empty'] = [{'frame': r['frame'], 'shown': bool(r.get('shown')), 'ms': r.get('frame_ms')}
+                       for i, r in enumerate(rows)
+                       if not r.get('classic') and not r.get('draws') and not r.get('menu') and
+                       any(x.get('draws') for x in rows[max(0, i - 3):i]) and
+                       any(x.get('draws') for x in rows[i + 1:i + 4])]
     if thumbs:
-        for g in (telling or glitches)[:3]:
+        # The first three that the thumbnails (the last 150 frames) hold.
+        made = 0
+        for g in (telling or glitches):
             name = 'triage-f%d.png' % g['frame']
-            if crop_picture(thumbs, g, os.path.join(args.out, name)):
+            if made < 3 and crop_picture(thumbs, g, os.path.join(args.out, name)):
                 g['picture'] = name
+                made += 1
     if args.play:
         replay_checks(snap, tiles, args, report)
     report['glitches'] = [{k: v for k, v in g.items() if k not in ('hit', 'index')}

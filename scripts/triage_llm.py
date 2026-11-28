@@ -13,6 +13,8 @@ the tokens) and triage-llm.md beside triage.md, and prints the answer. The model
 game cannot share a 16 GB GPU: triage (and its --play) first, then this.
 """
 import argparse
+import base64
+import glob
 import json
 import os
 import re
@@ -176,12 +178,36 @@ def effort_value(effort):
         return effort
 
 
-def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=False):
+PICTURES = """
+=== pictures
+Attached, one per glitch frame of the report (its name gives the frame): four panels side by side,
+the thumbnails (256x144, shown at 2x) of the frame before, the glitch frame, the frame after, and
+the glitch frame's difference from the mean of the other two (x4); the tiles found outlined in red.
+Look at them: a draw missing or broken (an object, a part of the scene gone or wrong for a frame or
+two) is a fault; a hit flash, sparks, an animation, a fade or a camera cut is the game's own. Add
+to your JSON a "pictures" list: [{{"file": "name", "seen": "what changes in it", "fault": true or
+false, "why": "short"}}], and let it weigh on "cause" and "confidence".
+"""
+
+
+def content_with_pictures(prompt, files):
+    """The user message: the prompt, then each picture (a data URI, as OpenAI's image_url)."""
+    parts = [{'type': 'text', 'text': prompt}]
+    for f in files:
+        parts.append({'type': 'text', 'text': 'Picture %s:' % os.path.basename(f)})
+        with open(f, 'rb') as fh:
+            data = base64.b64encode(fh.read()).decode()
+        parts.append({'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + data}})
+    return parts
+
+
+def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=False, pictures=()):
     # Inkling 2's chat template takes reasoning_effort (a level or 0.0-0.99, default high = 0.9)
     # and puts it in a system message of its own; `none` (0.0) still thinks a little. Sampling as
     # Thinking Machines evaluates it and Unsloth recommends: temperature 1, top-p 1, top-k 0,
     # min-p 0 (--sampling).
-    body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}],
+    content = content_with_pictures(prompt, pictures) if pictures else prompt
+    body = {'model': model, 'messages': [{'role': 'user', 'content': content}],
             'max_tokens': max_tokens,
             'chat_template_kwargs': {'reasoning_effort': effort_value(effort)}}
     body.update(sampling)
@@ -227,6 +253,9 @@ def main():
     ap.add_argument('--wide', action='store_true',
                     help='more of the code (the whole draw path; ~40k tokens): for a model with '
                          'room for it')
+    ap.add_argument('--images', action='store_true',
+                    help='attach the triage\'s pictures of the glitch frames (triage-f*.png; a '
+                         'model with vision: Bonsai 2.5 with its mmproj)')
     ap.add_argument('--schema', action='store_true',
                     help='constrain the answer to the JSON form (a grammar on the server)')
     ap.add_argument('--timeout', type=int, default=1800)
@@ -246,11 +275,15 @@ def main():
     report = open(report_path, encoding='utf-8').read()
     cls = json.load(open(meta_path, encoding='utf-8'))['verdict']['class'] if os.path.exists(meta_path) else 'image'
     prompt = PROMPT.format(report=report, code=code_for(cls, a.wide))
+    pictures = sorted(glob.glob(os.path.join(a.snapshot, 'triage-f*.png')))[:3] if a.images else []
+    if pictures:
+        prompt += PICTURES.format()
     content, reasoning, finish, usage, timings, secs = ask(a.url, a.model, prompt, a.effort, a.timeout,
                                                           a.max_tokens, sampling_of(a.sampling),
-                                                          a.schema)
+                                                          a.schema, pictures)
     out = {'class': cls, 'model': a.model, 'effort': a.effort, 'sampling': a.sampling,
            'wide': a.wide, 'max_tokens': a.max_tokens, 'schema': a.schema,
+           'pictures': [os.path.basename(f) for f in pictures],
            'seconds': round(secs, 1), 'finish': finish,
            'usage': usage, 'prompt_chars': len(prompt), 'reasoning_chars': len(reasoning),
            'tokens_per_s': timings.get('predicted_per_second')}
