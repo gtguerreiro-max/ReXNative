@@ -216,7 +216,8 @@ def game_layer_h(layer, comments=True):
     w('inline constexpr bool kDefaultOcclusion = %s;' % str(bool(d.get('occlusion', False))).lower())
     w('inline constexpr double kDefaultDisplayAspect = %s;' % d.get('display_aspect', '16.0 / 9.0'))
     if comments:
-        w('// kDefaultCmdBuf: recorded command buffers (RunCommandBuffer): 0 off, 1 count, 2 replay.')
+        w('// kDefaultCmdBuf: recorded command buffers (RunCommandBuffer): 0 off, 1 count, 2 replay,')
+        w('// 3 automatic (counted until their buffers decode whole, then replayed).')
     w('inline constexpr int32_t kDefaultCmdBuf = %d;' % int(d.get('cmdbuf', 0)))
     if d.get('cmdbuf_bin_mask'):
         if comments:

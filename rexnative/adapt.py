@@ -194,6 +194,15 @@ def _sure(row):
             all(a == row['address'] for a, _how, _conf in cross.values()))
 
 
+def _cmdbuf_default(row):
+    """The layer's kDefaultCmdBuf for the RunCommandBuffer found (cmd_replay.cpp): 2 replay when
+    it is sure, 3 automatic when found at all (counted first, replayed once its buffers decode
+    whole), 0 when there is none."""
+    if _sure(row):
+        return 2
+    return 3 if row.get('address') else 0
+
+
 def adapt(target, refs, overrides=None, log=print):
     info = xex.read(target['xex']) if target.get('xex') else None
     lib, ver = xex.d3d_library(info) if info else (None, None)
@@ -432,12 +441,15 @@ def adapt(target, refs, overrides=None, log=print):
         # also found it at (the same D3D library): the draws inside them reach no other hook
         # (Iron Brigade's static scenery, 121 draws a frame of Halo: Combat Evolved
         # Anniversary's cutscenes, all of Blur's cars and track: a race of headlights alone);
-        # overrides.json may say 0.
+        # found but not that sure, the replay is automatic (cmdbuf 3: it counts until 64
+        # buffers in a row decode whole as PM4 command buffers, which a wrong function's
+        # arguments never do, then replays; Forza Motorsport 2's, medium, held its cars, its
+        # track and its menu car); overrides.json may say 0.
         'defaults': {'enabled': True,
                      'render_height': p['scene'].get('height', 720),
                      'occlusion': False,
                      'display_aspect': '16.0 / 9.0',
-                     'cmdbuf': 2 if _sure(funcs.get('RunCommandBuffer', {})) else 0,
+                     'cmdbuf': _cmdbuf_default(funcs.get('RunCommandBuffer', {})),
                      # Where the replay reads the bin mask a buffer starts from: it moves with
                      # the XDK (constants.bin_mask_offset); None keeps hook_args.h's 12956.
                      'cmdbuf_bin_mask': constants.bin_mask_offset(T)},

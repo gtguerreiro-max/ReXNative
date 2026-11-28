@@ -430,8 +430,8 @@ RunCommandBuffer is now hooked (`adapt` finds it and turns the replay on when it
 writes, constants, shader loads, predication, and DRAW_INDX packets as native draws, with the
 state the call inherits and keeps as the GPU has it. A buffer is checked whole before anything
 is applied. In Iron Brigade's first mission that is 2 buffers and 343 draws a frame, about
-0.5 ms of decoding. `--rexnative_cmdbuf` 0 off, 1 count and log, 2 replay (the layer's
-`kDefaultCmdBuf`); `--rexnative_d3d_control` takes `cmdbuf 0|1|2`, `cmdbuf log N` and
+0.5 ms of decoding. `--rexnative_cmdbuf` 0 off, 1 count and log, 2 replay, 3 automatic (the
+layer's `kDefaultCmdBuf`); `--rexnative_d3d_control` takes `cmdbuf 0|1|2|3`, `cmdbuf log N` and
 `cmdbuf dump [tag]` (each packet of the next two buffers into the trace folder); draw-debug.txt
 bits 4096 and 8192 skip the replayed draws or all others.
 
@@ -450,6 +450,28 @@ the replay first refused and then drew 512 rows up:
   `kCmdBufBinMaskOffset`. Read at the wrong offset, every predicated draw was skipped.
 
 `cmdbuf dump tag:N` dumps the next N calls (a whole frame of Midnight Club's is 67).
+
+Forza Motorsport 2 (XDK 4802, the oldest D3D with recorded buffers so far) draws its race (the
+track, the stands, every car), the car on its Car Select turntable and its HUD minimap from 132 to
+650 buffers a frame; without them the race showed the sky and the HUD over black. Two things kept
+them out:
+
+- `adapt` found its RunCommandBuffer with medium confidence (7 of 8 callees) and no reference port
+  at its D3D build to agree, so the layer left the replay off (`kDefaultCmdBuf` 0). A found
+  function that is not that sure now gets mode 3, automatic: the calls are decoded and counted, and
+  after 64 buffers in a row walk whole (chunk list, every packet, with draws among them) the replay
+  goes on from the next frame; a rejected buffer starts the count again. A wrong function's
+  arguments never read as a complete PM4 command buffer, so the check is the buffers themselves.
+- Its chunk list entries are the INDIRECT_BUFFER packet's two dwords as the packet has them,
+  address then size (its Run, sub_82375ED0, copies both as they are), where XDK 20353's keep the
+  size first with its flag byte (Iron Brigade's sub_82655560 clears the byte and swaps them). Every
+  buffer was refused as `bad_entry`. The order is learnt from the first buffer that walks clean
+  (until then a refused buffer is tried in the other order too) and logged once: `chunk list
+  entries are address then size`.
+
+With both, 0 buffers refused and about 1900 draws a frame replayed in a race at 60 FPS on the PC
+(decoding 3 to 6 ms a frame there); the race matches ReXGlue's renderer frame for frame (oracle
+mode at the start line: mean difference 2.7 of 255, the texture filtering and edges).
 
 Blur draws its cars, its track and its scenery from about 20 recorded buffers a frame (1500 to
 2000 draws): without the replay its races showed the HUD and the tail lights on black. `adapt`

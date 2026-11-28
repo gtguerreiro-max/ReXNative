@@ -37,6 +37,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -44,7 +45,8 @@
 
 REXCVAR_DEFINE_INT32(rexnative_cmdbuf, -1, "ReXNative",
                      "Recorded command buffers (RunCommandBuffer): -1 the game layer's default, "
-                     "0 off, 1 count (decode and log them, no effect), 2 replay their draws");
+                     "0 off, 1 count (decode and log them, no effect), 2 replay their draws, 3 "
+                     "automatic (count until 64 buffers in a row decode whole, then replay)");
 REXCVAR_DEFINE_INT32(rexnative_cmdbuf_log, 4, "ReXNative",
                      "With --rexnative_cmdbuf 1 or 2: how many RunCommandBuffer calls to log in "
                      "detail (header, chunks, opcode histogram)");
@@ -86,6 +88,10 @@ constexpr uint32_t kMaxNodes = 256;            // chunk list nodes per buffer (a
 constexpr uint32_t kMaxNodeEntries = 16;       // 136-byte nodes: 16 entries of 8 bytes
 constexpr uint32_t kMaxIbDwords = 0xFFFFF;     // the CP's INDIRECT_BUFFER length field
 constexpr uint32_t kBudgetDwords = 1u << 21;   // per walk, nested buffers included
+// Mode 3: the buffers decoded whole in a row (with draws among them) before the replay goes on.
+// A function the layer found with medium confidence is only taken for RunCommandBuffer this way:
+// a wrong one's arguments never walk as complete PM4 command buffers.
+constexpr uint32_t kAutoClean = 64;
 // First register of each constant kind in SET_CONSTANT and LOAD_ALU_CONSTANT: ALU (float),
 // fetch, bool, loop, register.
 constexpr uint32_t kConstantBase[] = {0x4000, 0x4800, 0x4900, 0x4908, 0x2000};
@@ -206,6 +212,12 @@ struct State {
   uint32_t dump_left = 0;
   std::string dump_tag, dump_dir;
   uint64_t call_index = 0;
+  // The order of a chunk list entry's two dwords (CollectChunks), and whether a buffer that
+  // walked clean has settled it; until then a rejected buffer is tried in the other order too.
+  bool address_first = false, order_known = false;
+  // Mode 3 (automatic): buffers decoded whole in a row while counting; at kAutoClean the replay
+  // goes on (from the next frame), and a rejected one starts the count again.
+  uint32_t auto_clean = 0;
   // The first distinct registers the window's buffers wrote that no draw reads.
   uint32_t ignored_ids[8] = {};
   uint32_t ignored_count = 0;
@@ -292,9 +304,9 @@ void Init(State& s) {
   s.initialized = true;
   const int32_t cvar = REXCVAR_GET(rexnative_cmdbuf);
   const int32_t mode = cvar >= 0 ? cvar : rexnative::game::kDefaultCmdBuf;
-  s.requested = s.mode = std::clamp<int32_t>(mode, 0, 2);
+  s.requested = s.mode = std::clamp<int32_t>(mode, 0, 3);
   s.log_left = REXCVAR_GET(rexnative_cmdbuf_log);
-  if (s.mode) REXLOG_INFO("ReXNative cmdbuf: mode {} (1 count, 2 replay)", s.mode);
+  if (s.mode) REXLOG_INFO("ReXNative cmdbuf: mode {} (1 count, 2 replay, 3 automatic)", s.mode);
 }
 
 // A hex override cvar; empty keeps `seed`.
@@ -333,8 +345,13 @@ bool NodeReadable(uint32_t node, uint32_t bytes) {
          heap->QueryRangeAccess(node, node + bytes - 1) != rex::memory::PageAccess::kNoAccess;
 }
 
-Reason CollectChunks(const uint8_t* base, const CommandBufferHeader& h, std::vector<Ib>& ibs,
-                     uint32_t* total, uint32_t* where) {
+// An entry is the two dwords of the INDIRECT_BUFFER packet Run writes for it, in one of two
+// orders. XDK 20353's D3D (Iron Brigade's sub_82655560) keeps the size first, with its flag
+// byte, and the address second; XDK 4802's (Forza Motorsport 2's sub_82375ED0) keeps them as the
+// packet has them, address first, and copies both as they are. `address_first` picks the order
+// (AfterRun learns it from the first buffer that walks clean).
+Reason CollectChunks(const uint8_t* base, const CommandBufferHeader& h, bool address_first,
+                     std::vector<Ib>& ibs, uint32_t* total, uint32_t* where) {
   uint64_t sum = 0;
   uint32_t nodes = 0;
   for (uint32_t node = h.chunks; node; node = Load32(base, node)) {
@@ -344,7 +361,8 @@ Reason CollectChunks(const uint8_t* base, const CommandBufferHeader& h, std::vec
     if (count < 1 || count > kMaxNodeEntries || !NodeReadable(node, 8 + 8 * count))
       return Reason::kBadChunkList;
     for (uint32_t i = 0; i < count; ++i) {
-      const uint32_t d0 = Load32(base, node + 8 + 8 * i), addr = Load32(base, node + 12 + 8 * i);
+      uint32_t d0 = Load32(base, node + 8 + 8 * i), addr = Load32(base, node + 12 + 8 * i);
+      if (address_first) std::swap(d0, addr);
       const uint32_t flag = d0 >> 24, n = d0 & 0xFFFFFF;
       // The high byte is 0x81, or 0x8F for the async kind's PFD buffers (Iron Brigade's XDK
       // 20xxx); XDK 6995's D3D writes the dword count alone and leaves the byte as the heap
@@ -1262,8 +1280,9 @@ void AfterRun(const uint8_t* base, const RunContext& c) {
   }
   GuestStateTracker& gs = GuestState();
 
-  // The mode for this call.
-  int32_t mode = s.mode;
+  // The mode for this call. Automatic (3) counts until the buffers have proved themselves.
+  const bool automatic = s.mode == 3;
+  int32_t mode = automatic ? 1 : s.mode;
   const uint32_t status = h.flags & 0xF;
   if (mode && (status == 0 || status == 2)) {
     // Never begun, or still recording (BeginCommandBuffer's 2): its chunk list is not complete.
@@ -1305,11 +1324,10 @@ void AfterRun(const uint8_t* base, const RunContext& c) {
   const uint64_t t0 = Ticks();
   const uint8_t* const pm = rexnative::host::Memory()->GetPhysicalMembase();
   ++f[kBuffers];
-  s.ibs.clear();
   uint32_t top_dwords = 0, bad_node = 0;
-  const Reason collected = CollectChunks(base, h, s.ibs, &top_dwords, &bad_node);
-  f[kIbs] += s.ibs.size();
-  f[kDwords] += top_dwords;
+  bool address_first = s.address_first;
+  s.ibs.clear();
+  Reason collected = CollectChunks(base, h, address_first, s.ibs, &top_dwords, &bad_node);
 
   // The bin state the buffer starts with: the device's segment start writes SET_BIN_MASK from
   // its bin mask and SET_BIN_SELECT 0x00000000FFFFFFFF (Iron Brigade's sub_826430B0), and with
@@ -1326,7 +1344,6 @@ void AfterRun(const uint8_t* base, const RunContext& c) {
   const bool dumping = s.dump_left > 0;
   std::string dump, rd;
   std::vector<uint32_t> mirror;
-  if (dumping) mirror.assign(gs.regs(), gs.regs() + kGuestRegisterCount);
   auto setup = [&](Walker& w) {
     w.nested_ok = (h.flags & 0x20) && REXCVAR_GET(rexnative_cmdbuf_nested);
     w.predication = REXCVAR_GET(rexnative_cmdbuf_predication);
@@ -1337,15 +1354,68 @@ void AfterRun(const uint8_t* base, const RunContext& c) {
     w.budget = kBudgetDwords - top_dwords;
   };
 
-  Walker w1(base, pm, c, s);
-  setup(w1);
-  if (dumping) {
-    w1.dump = &dump;
-    w1.mirror = mirror.data();
+  // Pass 1 over the chunk list as collected, in a fresh Walker (slot 1: the other entry order).
+  std::optional<Walker> walks[2];
+  auto pass1 = [&](int slot) -> bool {
+    Walker& w = walks[slot].emplace(base, pm, c, s);
+    setup(w);
+    if (dumping) {
+      dump.clear();
+      mirror.assign(gs.regs(), gs.regs() + kGuestRegisterCount);
+      w.dump = &dump;
+      w.mirror = mirror.data();
+    }
+    if (collected != Reason::kNone) {
+      w.Fail(collected, bad_node, 0, 0);
+      return false;
+    }
+    return w.Walk<false>(s.ibs);
+  };
+  bool ok = pass1(0);
+  int used = 0;
+  if (!ok && !s.order_known) {
+    // The entries' order is not settled yet: the other one, kept only if the buffer walks clean.
+    std::vector<Ib> first;
+    first.swap(s.ibs);
+    std::string first_dump;
+    first_dump.swap(dump);
+    const Reason first_collected = collected;
+    const uint32_t first_dwords = top_dwords, first_node = bad_node;
+    collected = CollectChunks(base, h, !address_first, s.ibs, &top_dwords, &bad_node);
+    if (pass1(1)) {
+      ok = true;
+      used = 1;
+      address_first = !address_first;
+    } else {
+      // Report the first order's failure, as before.
+      s.ibs.swap(first);
+      dump.swap(first_dump);
+      collected = first_collected;
+      top_dwords = first_dwords;
+      bad_node = first_node;
+    }
   }
-  bool ok = collected == Reason::kNone;
-  if (!ok) w1.Fail(collected, bad_node, 0, 0);
-  ok = ok && w1.Walk<false>(s.ibs);
+  if (ok && !s.order_known) {
+    s.order_known = true;
+    s.address_first = address_first;
+    REXLOG_INFO("ReXNative cmdbuf: chunk list entries are {} (call {} cb {:08X})",
+                address_first ? "address then size, as the packet has them (an early XDK's D3D)"
+                              : "size then address",
+                call, c.cb);
+  }
+  Walker& w1 = *walks[used];
+  f[kIbs] += s.ibs.size();
+  f[kDwords] += top_dwords;
+  if (automatic) {
+    if (!ok) {
+      s.auto_clean = 0;
+    } else if (w1.draws_seen && ++s.auto_clean == kAutoClean && s.requested == 3) {
+      s.requested = 2;
+      REXLOG_INFO("ReXNative cmdbuf: automatic: {} buffers in a row decoded whole: their draws "
+                  "are replayed from the next frame",
+                  kAutoClean);
+    }
+  }
   if (!ok) {
     ++f[kRejected];
     ++f[kRejectFirst + uint32_t(w1.reason)];
@@ -1436,8 +1506,9 @@ void AfterRun(const uint8_t* base, const RunContext& c) {
 void Control(const std::string& arg, const std::string& arg2, const std::string& trace_dir) {
   State& s = g_state;
   Init(s);
-  if (arg == "0" || arg == "1" || arg == "2") {
+  if (arg == "0" || arg == "1" || arg == "2" || arg == "3") {
     s.requested = arg[0] - '0';
+    s.auto_clean = 0;
     REXLOG_INFO("ReXNative cmdbuf: mode {} requested (from the next frame)", s.requested);
     if (s.requested == 2 && !rexnative::game::kFollowSwapDeviceOnly)
       REXLOG_WARN("ReXNative cmdbuf: this layer follows every device: replay stays at count");
