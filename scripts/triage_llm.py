@@ -49,6 +49,43 @@ EXCERPTS = {
     'none': [],
 }
 MAX_CODE_CHARS = 40000
+STORE_H = os.path.join('renderer', 'src', 'native', 'pipeline_store.h')
+# --wide: more of the code around it, for a model with room for it (Bonsai 2.5's 262k context on
+# 7.6 GB of weights): the whole draw path and what feeds it.
+EXCERPTS_WIDE = {
+    'pipelines': EXCERPTS['pipelines'] + [
+        (DRAW, r'Pipelines by PipelineKey hash\. With --rexnative_async_pipelines', 30),
+        (DRAW, r'^DrawRenderer::Impl::Pipeline\* DrawRenderer::Impl::GetPipeline\(', 'function'),
+        (DRAW, r'^void DrawRenderer::Impl::WaitForPipeline\(Pipeline\* p\)', 'function'),
+        (DRAW, r'^void DrawRenderer::Impl::PipelineWorker\(', 'function'),
+        (STORE_H, r'^// ReXNative renderer: pipelines that survive runs', 19),
+        (DRAW, r'^void DrawRenderer::Impl::Draw\(const DrawState& s, const DrawPrep\* prep\)', 'function'),
+    ],
+    'generic': EXCERPTS['generic'] + [
+        (DRAW, r'^void DrawRenderer::Impl::Draw\(const DrawState& s, const DrawPrep\* prep\)', 'function'),
+    ],
+    'textures': EXCERPTS['textures'] + [
+        (TEXTURES, r'^void TextureCache::MarkUsed\(', 'function'),
+        (DRAW, r'^void DrawRenderer::Impl::Draw\(const DrawState& s, const DrawPrep\* prep\)', 'function'),
+    ],
+    'failed': [
+        (DRAW, r'^void DrawRenderer::Impl::Draw\(const DrawState& s, const DrawPrep\* prep\)', 'function'),
+    ],
+}
+MAX_CODE_CHARS_WIDE = 160000
+
+# Per model: its sampling, reasoning effort and output budget, from its card.
+PROFILES = {
+    # Inkling 2 Mini (Thinking Machines): evaluated at temperature 1; reasoning_effort none (0.0,
+    # still thinks), minimal, low, medium, high (default), xhigh, max, or 0.0-0.99.
+    'inkling': {'sampling': 'temperature=1.0,top_p=1.0,top_k=0,min_p=0.0', 'effort': 'low',
+                'max_tokens': 8192},
+    # Ternary Bonsai 2.5 27B (PrismML, from Qwen3.8-27B): thinks by default; reasoning_effort
+    # medium or xhigh (default; low behaves as xhigh); thinking sampling below, min_p 0 given
+    # explicitly (llama.cpp's default is 0.05); 16k tokens leave room for the thinking.
+    'bonsai': {'sampling': 'temperature=1.0,top_p=0.95,top_k=20,min_p=0.0,presence_penalty=0.0',
+               'effort': 'medium', 'max_tokens': 16384},
+}
 
 PROMPT = """You help debug ReXNative, a native Direct3D 12 renderer for Xbox 360 games recompiled
 with ReXGlue (the game's own D3D calls are hooked; each guest draw becomes a host draw). A player
@@ -94,11 +131,12 @@ def excerpt(path, start, end):
     return '// %s:%d\n%s' % (path.replace('\\', '/'), i + 1, '\n'.join(lines[i:j]))
 
 
-def code_for(cls):
+def code_for(cls, wide=False):
     out, size = [], 0
-    for path, start, end in EXCERPTS.get(cls, []):
+    table, limit = (EXCERPTS_WIDE, MAX_CODE_CHARS_WIDE) if wide else (EXCERPTS, MAX_CODE_CHARS)
+    for path, start, end in table.get(cls, EXCERPTS.get(cls, [])):
         piece = excerpt(path, start, end)
-        if piece and size + len(piece) <= MAX_CODE_CHARS:
+        if piece and size + len(piece) <= limit:
             out.append(piece)
             size += len(piece)
     return '\n\n'.join(out) if out else '(none: this class has no code to point at; say what to try next)'
@@ -178,30 +216,40 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('snapshot')
     ap.add_argument('--url', default=os.environ.get('REXNATIVE_LOCAL_LLM_URL') or 'http://127.0.0.1:8081/v1')
-    ap.add_argument('--model', default='inkling')
-    ap.add_argument('--effort', default='low',
-                    help='reasoning effort: none, minimal, low, medium, high, xhigh, max, or 0.0-0.99')
-    ap.add_argument('--sampling', default='temperature=1.0,top_p=1.0,top_k=0,min_p=0.0',
-                    help='the request\'s sampling (Inkling 2: as Thinking Machines evaluates it)')
+    ap.add_argument('--model', default='inkling', help='the server\'s model alias')
+    ap.add_argument('--profile', choices=sorted(PROFILES),
+                    help='the model\'s card settings (default: the one named like --model, else '
+                         'inkling)')
+    ap.add_argument('--effort', help='reasoning effort (Inkling: none, minimal, low, medium, high, '
+                    'xhigh, max, or 0.0-0.99; Bonsai: medium or xhigh)')
+    ap.add_argument('--sampling', help='the request\'s sampling, k=v,... (default: the profile\'s)')
+    ap.add_argument('--wide', action='store_true',
+                    help='more of the code (the whole draw path; ~40k tokens): for a model with '
+                         'room for it')
     ap.add_argument('--schema', action='store_true',
                     help='constrain the answer to the JSON form (a grammar on the server)')
     ap.add_argument('--timeout', type=int, default=1800)
-    ap.add_argument('--max-tokens', type=int, default=8192,
+    ap.add_argument('--max-tokens', type=int,
                     help='its thinking and answer together (Inkling at medium effort thought past '
                          '21,000 tokens and 20 minutes without answering)')
     ap.add_argument('--tag', default='', help='suffix of the output files (comparing runs)')
     a = ap.parse_args()
+    prof = PROFILES[a.profile or next((k for k in PROFILES if k in a.model.lower()), 'inkling')]
+    a.effort = a.effort or prof['effort']
+    a.sampling = a.sampling or prof['sampling']
+    a.max_tokens = a.max_tokens or prof['max_tokens']
     report_path = os.path.join(a.snapshot, 'triage.md')
     meta_path = os.path.join(a.snapshot, 'triage.json')
     if not os.path.exists(report_path):
         raise SystemExit('no triage.md: run scripts/triage.py first')
     report = open(report_path, encoding='utf-8').read()
     cls = json.load(open(meta_path, encoding='utf-8'))['verdict']['class'] if os.path.exists(meta_path) else 'image'
-    prompt = PROMPT.format(report=report, code=code_for(cls))
+    prompt = PROMPT.format(report=report, code=code_for(cls, a.wide))
     content, reasoning, finish, usage, timings, secs = ask(a.url, a.model, prompt, a.effort, a.timeout,
                                                           a.max_tokens, sampling_of(a.sampling),
                                                           a.schema)
-    out = {'class': cls, 'effort': a.effort, 'sampling': a.sampling, 'schema': a.schema,
+    out = {'class': cls, 'model': a.model, 'effort': a.effort, 'sampling': a.sampling,
+           'wide': a.wide, 'max_tokens': a.max_tokens, 'schema': a.schema,
            'seconds': round(secs, 1), 'finish': finish,
            'usage': usage, 'prompt_chars': len(prompt), 'reasoning_chars': len(reasoning),
            'tokens_per_s': timings.get('predicted_per_second')}

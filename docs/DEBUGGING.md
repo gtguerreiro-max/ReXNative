@@ -358,6 +358,16 @@ patch that applies (no line numbers), or code it was not shown; where nothing wa
 point at the weak candidates (Limbo: the boy's head, where his eyes are missing on the native
 renderer).
 
+Ternary Bonsai 2.5 27B (PrismML, from Qwen3.8-27B; its Q2_0 file, 7.7 GB, on llama.cpp b12676:
+131072 tokens of context fit the 16 GB GPU with a q8_0 KV cache) on the same four, `--model
+bonsai25` (the script's `bonsai` profile: reasoning_effort medium, temperature 1, top-p 0.95,
+top-k 20, min-p 0): all right, 40 to 144 s, 31 to 42 tokens a second; Limbo's test skips read
+more plainly than Inkling's (which, on the full GPU, called the verdict an overstatement). With
+`--wide` (the whole draw path and the pipeline store, ~20,000 tokens of code) it answered in 176 s
+and added the lead the narrow excerpt could not give: the pipeline cache's prewarm, so that the
+pipeline is ready before its first draw. Inkling with `--wide` patched `Holds()` to hold every such
+frame. Both: no line-exact patches.
+
 ## On the Steam Deck
 
 `python scripts\deck_drive.py <work>\<game> <label> "<at>:<item>,..." <end> [flags]` starts an
