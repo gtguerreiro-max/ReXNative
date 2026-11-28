@@ -20,6 +20,7 @@ ReXNative Manager's tests run stock too.
 | The symptom | The tool | What it answers |
 |---|---|---|
 | Something is drawn wrong and stays wrong | `live.ps1 capture`, then `rdoc.ps1 summary`, `history`, `inputs` | which pass and draw made the pixel, with what |
+| A flicker of a frame or two, now and then | a snapshot right after it, then `python scripts\triage.py <snapshot>` | the glitch frames of the seconds before, where they are, and what the renderer counted there (draws skipped while their pipelines compiled, textures missing...) |
 | It is wrong only now and then, or only in motion | `live.ps1 record 4`, then `live.ps1 play` | the same frames again, every time: wrong in the replay too, the data or the drawing is wrong; right in the replay, the timing or the renderer's leftover state is |
 | Right in the replay, wrong in the game | `live.ps1 record 1` at the fault, `live.ps1 play`, `live.ps1 compare` | the first resolve of that frame that differs between the game and its replay: the pass the leftover state is in |
 | A texture looks wrong | `live.ps1 audit` | the textures whose guest memory changed unseen, and the ones whose GPU copy is not guest memory's |
@@ -257,6 +258,105 @@ snapshot taken on the Steam Deck plays on the PC with the same executable
 the PC too, the fault is in the data or in how it is drawn; right on the PC while the Deck's
 picture is wrong, it is in what differs on the Deck (its GPU and driver under Proton, its
 settings). The ReXNative Manager sends the newest snapshots with a report from the Deck.
+
+## The frame journal: the seconds before a snapshot
+
+A glitch of a frame or two is gone before the player reaches the settings menu, and the
+snapshot's picture and trace come after it. So the renderer keeps the last seconds in memory all
+the time (`--rexnative_journal`, on by default; journal.h, frame_signature.h), and a snapshot
+writes them beside its picture and trace:
+
+- `journal.csv`: a row a frame for the last 1024 frames (34 s at 30 frames a second): its draws,
+  clears and resolves; the draws skipped while their pipelines compile (`pending`), drawn on
+  their unspecialized shaders (`generic`), failed, unsupported; the textures missing or stale;
+  whether it was held back or shown with draws missing; its time and the GPU's; two hashes of its
+  draw list; the pad; whether the settings menu was up.
+- `events.csv`: each draw that was skipped or went wrong, with its index in the frame (the draw
+  log's and RenderDoc's `d<index>`), its shaders' ucode hashes, its primitive and count, its render
+  target and what happened.
+- `tiles.bin`: each shown frame's signature, from one compute pass over the front buffer as the
+  game wrote it: 32 x 18 tiles, each with its mean colour and its darkest and brightest pixel. A
+  draw left out for a frame moves its tiles' mean, a few wrong pixels their extremes.
+- `thumbs.bin`: thumbnails (256 x 144) of the last 150 frames shown, through the display ramp as
+  the snapshot's picture.
+
+While the settings menu is up nothing goes into the pictures' rings, so a snapshot taken from
+the menu keeps the seconds before the player opened it; the files are written once the
+snapshot's trace has its frames, which are in the journal too. The cost, always on: a few loads
+and compares a draw, a row a frame, and a compute pass reading the front buffer once (25.6 MB of
+GPU memory for the rings; ~21 MB more a snapshot). Measured on the Steam Deck (2026-11-28,
+Geometry Wars 3's gameplay trace played as fast as it goes, headless, three runs each way): 0.14
+ms of GPU a frame (3.04 against 2.89 ms: 0.4 % of a 30 fps frame); on the PC the CPU a draw is
+the same with it and without (2.41 against 2.40 us). The Deck's runs without a frame cap also
+showed 0.38 us more a draw: the GPU's extra work holding the CPU back, not the journal's own.
+
+`python scripts\triage.py <snapshot>` reads them, without the game, in a second or two, and
+writes `triage.md`: a report of a fixed form and size (under ~1500 tokens) for a person or a
+model to read instead of logs and pictures, with `triage.json` (all of it) and
+`triage-f<frame>.png` (the thumbnails before, at and after a glitch frame, the tiles marked, and
+their difference):
+
+- glitch frames: tiles that differ from the frames before and after while those two agree. Each
+  tile has its own threshold, above its frame-to-frame noise (film grain) and above what it does
+  by itself now and then (a game's flickering light, an edge moving unevenly), and the tile's own
+  motion around the frame is taken off, so what is left is rare for that tile;
+- what the renderer counted, in the whole journal and at each glitch frame, with the shader pairs
+  of the draws behind it;
+- a verdict from fixed rules (`pipelines`, `generic`, `textures`, `failed`, `draw_list`, `image`,
+  `none`) and where to look next: settings to try and the functions in the code.
+
+`--play` (with `--run <game run folder>` when the snapshot is not in it) plays the snapshot's
+trace on the PC three times with the game's own executable, stock, with its journal
+(`--rexnative_trace_play_journal`): whether the frames are the same every time, and how far they
+are from the journal's frames of the same moment. `--variant NAME="FLAGS"` plays it again with
+more flags and says whether the picture changes.
+
+A snapshot from a build before the journal has its picture and trace only: `triage.py --play`
+then plays the trace with the game's current build (its run folder from `--run`, or
+`--work-roots` for a snapshot copied into `<...>\<slug>\snapshots\`), captures the third time
+through and sets it against the picture, tile by tile. The Steam Deck's snapshots of 2026-11-21
+to 27, played on the PC: Forza Horizon (two) and Red Faction Guerrilla looked like their pictures
+(the fault, if any, is in the trace: it is the loop to fix it in); Blur's menu, a still scene,
+did not (the picture has a car's image behind the menu that the replay has not: an image kept
+from earlier frames, or the Deck).
+
+`--rexnative_journal_test_skip=N` (live) leaves out one draw every N frames, another each time,
+and notes it: a glitch made on purpose, to measure what the triage finds. Limbo on the PC
+(2026-11-28), 40 s walking through the forest, a draw left out every 45 frames: 23 left out, 9
+of them visible in the picture, 8 of those found (the ninth moved a few pixels by 45 levels), and
+no glitch frame found elsewhere.
+
+A real one from the Steam Deck (Geometry Wars 3, a first run without its pipeline cache, 2026-11-28):
+a new object's first two frames, 5056 and 5057, were shown without one of its draws (`d21`, vs
+`A437CE8D4D163471` ps `744FBDFA2F830A78`, pending: its pipeline still compiling), on the PC one
+frame only. Since `--rexnative_pipeline_hold_min` (8, 2026-11-24) a frame waiting for fewer
+pipelines is shown without their draws: on the Deck, where a pipeline takes 50 to 170 ms, an effect
+seen for the first time is missing for two to five frames. In a game this busy (sparks, a strobing
+grid at 60 frames a second) the picture alone does not tell those frames apart; the journal's
+counters do, and the triage names the frames, the draw and its shaders.
+
+`python scripts\triage_llm.py <snapshot>` hands `triage.md` and the code its verdict points to
+(picked by the script) to a local model on an OpenAI-compatible server (llama.cpp's
+llama-server, `--url`), once, and writes its answer as JSON (`triage-llm.json`: the cause, the
+draws, the code, a fix, how to check it). The model and a game cannot share a 16 GB GPU: the
+triage and its replay first, then the model.
+
+Inkling 2 Mini (2026-11-28; llama.cpp with `--jinja`, half its experts on the CPU beside a running
+game, ~21 tokens a second) on four real reports: the Deck's skipped draw above, Limbo's test skips,
+Limbo with nothing found, Blur's old snapshot whose replay did not look like its picture. With the
+sampling Thinking Machines evaluates it at (temperature 1, top-p 1, top-k 0, min-p 0; the script's
+`--sampling`) and `reasoning_effort` `low` (the script's default), every answer was right and valid
+JSON without a grammar, in 31 to 108 s: the frames, the draw and its shaders, `SelectPipeline` and
+`Holds` with `pipeline_hold_min`; the test skips for what they are; nothing to fix where nothing was
+found; the Blur picture as an image kept from earlier frames or the other machine, to be taken
+again. `none` thought longer than `low` (it does not turn thinking off: 73 to 446 s), and `medium`
+with a temperature of 0.3 thought past 21,000 tokens and 20 minutes without answering
+(`--max-tokens` stops that). `--schema` makes the server hold the answer to the JSON form (a
+grammar); it was not needed. What it does not do: a fix beyond the report's own lead (for the
+skipped draw it set `pipeline_hold_min` back to 1, the stutter the default was made to avoid), a
+patch that applies (no line numbers), or code it was not shown; where nothing was found it may
+point at the weak candidates (Limbo: the boy's head, where his eyes are missing on the native
+renderer).
 
 ## On the Steam Deck
 
