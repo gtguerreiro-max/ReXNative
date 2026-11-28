@@ -5,8 +5,11 @@
 #include "native/sdk.h"
 
 #include "d3d12_device.h"
+#include "frame_signature.h"
 #include "fsr.h"
 #include "guest_memory.h"
+#include "hud/hud.h"
+#include "journal.h"
 #include "overlay.h"
 #include "present_debug.h"
 #include "renderer.h"
@@ -347,6 +350,8 @@ struct Presenter::Impl {
 
   present_debug::GlitchCatch glitch;
   present_debug::LumaProbeReadback probe;
+  // The journal's pictures (frame_signature.h).
+  present_debug::FrameSignature signature;
   // The settings menu over the frame (overlay.h).
   Overlay overlay;
   OverlayFrame overlay_frame;
@@ -375,6 +380,9 @@ struct Presenter::Impl {
   void FinishCapture();
   // Without it: the PNGs of the shots whose frames have completed, on a thread of their own.
   void WriteShots();
+  // The journal's rings into `dir` (frame_signature.h), the thumbnails shaded as the snapshot's
+  // picture (--rexnative_capture_shown).
+  void DumpSignature(const std::filesystem::path& dir);
 
   // The mark key, F12 (a Steam Input binding can send it from a back grip). True on the press.
   bool MarkPressed();
@@ -456,6 +464,7 @@ bool Presenter::Impl::Initialize() {
     capture_request = capture_dir / "capture.request";
   }
   glitch.Initialize();
+  signature.Initialize(device);
   overlay_ok = overlay.Initialize(device);
   fsr_ok = fsr.Initialize(device);
   return true;
@@ -534,6 +543,21 @@ bool Presenter::Impl::MarkPressed() {
   const bool pressed = down && !mark_down;
   mark_down = down;
   return pressed;
+}
+
+void Presenter::Impl::DumpSignature(const std::filesystem::path& dir) {
+  using Sig = present_debug::FrameSignature;
+  const bool as_shown = REXCVAR_GET(rexnative_capture_shown);
+  const bool monitor = as_shown && REXCVAR_GET(rexnative_display_monitor);
+  std::vector<uint32_t> table(kPwlWords), pwl(kPwlWords);
+  const RampMode table_mode = as_shown ? CopyRamp(false, table.data()) : kRampNone;
+  const RampMode pwl_mode = as_shown ? CopyRamp(true, pwl.data()) : kRampNone;
+  signature.Dump(r.d3d12(), r.device().command_list(), r.frame_fence(), dir,
+                 [=](Sig::Kind kind, std::vector<uint8_t>* rgb) {
+                   if (kind == Sig::kNative8888) ApplyRamp(table_mode, table.data(), rgb);
+                   if (kind == Sig::kNative2101010) ApplyRamp(pwl_mode, pwl.data(), rgb);
+                   if (monitor) ApplyMonitor(rgb);
+                 });
 }
 
 void Presenter::Impl::WriteShots() {
@@ -838,6 +862,18 @@ void Presenter::Impl::OnSwap(const SwapCall& swap, bool shown, const SwapCopy* c
       probe.Record(device, list, d.frame_slot(), image->texture, extent.width, extent.height,
                    mapping, rgb10a2, r.frame_index());
   }
+  // The journal's pictures of the frame shown, as the game wrote it; none while the settings menu
+  // is up, so that a snapshot taken from it has the seconds before it.
+  if (signature.on()) {
+    if (shown && found && !hud::MenuOpen())
+      signature.Record(device, list, image->texture, host->unorm, mapping, extent.width,
+                       extent.height, r.frame_index(),
+                       classic   ? present_debug::FrameSignature::kClassic
+                       : rgb10a2 ? present_debug::FrameSignature::kNative2101010
+                                 : present_debug::FrameSignature::kNative8888);
+    std::filesystem::path dir;
+    if (journal::TakeImageDump(&dir)) DumpSignature(dir);
+  }
 
   // The Xenos plugin's frame is captured alone (its own copy is the image); a snapshot takes it
   // as it is.
@@ -967,6 +1003,7 @@ bool Presenter::capture_holding_guest() const {
 void Presenter::AfterEndFrame() {
   Impl& m = *impl_;
   if (!m.shots.empty()) m.WriteShots();
+  if (m.signature.on()) m.signature.Poll(m.r.device().completed_fence());
   if (m.capture.pending) m.FinishCapture();
 }
 
@@ -976,6 +1013,17 @@ void Presenter::FinishShots() {
   if (m.capture.pending) m.FinishCapture();
   for (std::thread& t : m.shot_writers) t.join();
   m.shot_writers.clear();
+}
+
+void Presenter::DumpJournalNow() {
+  Impl& m = *impl_;
+  std::filesystem::path dir;
+  if (m.signature.on() && journal::TakeImageDump(&dir)) m.DumpSignature(dir);
+}
+
+void Presenter::FinishJournal() {
+  Impl& m = *impl_;
+  if (m.signature.on()) m.signature.Finish(m.r.device());
 }
 
 }  // namespace rexnative

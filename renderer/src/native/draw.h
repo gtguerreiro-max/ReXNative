@@ -152,6 +152,7 @@ class DrawRenderer {
     // the bytes the frame's copies carried.
     uint64_t gpu_mismatch_pages = 0;
     uint64_t reg_mismatches = 0;  // draws whose register file differs from Prepare's
+    uint64_t test_skipped = 0;    // --rexnative_journal_test_skip's (a glitch made on purpose)
   };
   // Prepare's draw path counters (the draw diag of --rexnative_profile).
   struct PrepareDiag {
@@ -243,6 +244,13 @@ class DrawRenderer {
 
   // Ucode hashes of a prepared draw's (vertex, pixel) shaders, 0 where there is none.
   static std::pair<uint64_t, uint64_t> ShaderHashes(const DrawPrep& prep);
+  // The last OnDraw's shaders' ucode hashes (unspecialized; 0: none loaded) and its index in the
+  // frame (the draw log's; ~0u: it returned before it got one), for the journal (journal.h).
+  struct LastDraw {
+    uint64_t vs = 0, ps = 0;
+    uint32_t index = ~0u;
+  };
+  LastDraw last_draw() const;
   // A prepared draw's first texture's size (width << 16 | height), 0 without one.
   static uint32_t FirstTextureSize(const DrawState& state, const DrawPrep& prep);
   // The ucode disassembly of a loaded shader; empty when no loaded shader has the hash.

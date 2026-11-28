@@ -111,6 +111,10 @@ class Presenter {
   void AfterEndFrame();
   // Once the GPU is idle (D3D12Device::WaitIdle): writes every capture still waiting and returns
   // when all their PNGs are on disk. The trace player calls it before it ends the process.
+  // The trace player's end: the journal's pictures asked for (journal::RequestDump) copied in the
+  // list now, and once it was submitted and the GPU is idle, written (FinishJournal).
+  void DumpJournalNow();
+  void FinishJournal();
   void FinishShots();
 
   bool front_buffer_found() const;

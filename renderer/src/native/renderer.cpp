@@ -15,6 +15,7 @@
 #include "frame_height.h"
 #include "frame_pacer.h"
 #include "hud/hud.h"
+#include "journal.h"
 #include "gpu_timer.h"
 #include "guard.h"
 #include "guest_memory.h"
@@ -721,6 +722,7 @@ bool NativeRenderer::Initialize() {
     upscaler_bound_ = true;
   }
   csv_ = std::make_unique<Csv>();
+  journal_ = journal::On();
   profile::enabled.store(REXCVAR_GET(rexnative_profile), std::memory_order_relaxed);
   const std::string path = REXCVAR_GET(rexnative_csv).empty()
                                ? std::string()
@@ -1577,6 +1579,7 @@ void NativeRenderer::ExecuteClassicSwap(const SwapCall& swap) {
                 frame_index_, double(classic_ns_) / 1e6 / double(classic_frames_));
     classic_frames_ = classic_ns_ = 0;
   }
+  if (journal_) JournalFrame(FrameStats{}, now - frame_start_ns_, true, shown);
   // The next native frame's time starts here.
   frame_start_ns_ = now;
   if (queue_) {
@@ -1628,9 +1631,105 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
     draw_->InvalidateListState();
   if (dbg::Markers()) [[unlikely]]
     dbg::Pass(device_->command_list(), SurfaceRegsFromRegisters(state.regs));
+  uint64_t before[kJournalCounters];
+  if (journal_) JournalCounters(before);
   draw_->OnDraw(state, prep);
+  if (journal_) JournalDraw(state, before);
   SubmitEarly();
   draw_ticks_ += Ticks() - t0;
+}
+
+// The draw counters whose rise is a journal event, in journal::Kind's order from kPending.
+void NativeRenderer::JournalCounters(uint64_t* out) const {
+  const DrawRenderer::Stats& ds = draw_->stats();
+  out[0] = ds.pso_pending;
+  out[1] = ds.pso_generic;
+  out[2] = ds.failed;
+  out[3] = ds.unsupported;
+  out[4] = ds.textures_missing;
+  out[5] = ds.textures_stale;
+  out[6] = ds.test_skipped;
+}
+
+void NativeRenderer::JournalDraw(const DrawState& state, const uint64_t* before) {
+  // The shaders by where their ucode is (an immediate one by its sequence number): what the draw
+  // holds already. Their ucode hashes cost a read of each shader object a draw (0.37 us a draw on
+  // the Steam Deck, mostly cache misses) and are taken only for an event.
+  const auto where = [](const ShaderRef& s) {
+    return s.immediate ? uint64_t(s.immediate_seq) << 32 : uint64_t(s.ucode) | uint64_t(s.dwords) << 32;
+  };
+  const uint64_t pair = journal::Mix(where(state.vs) * 0x9E3779B97F4A7C15ull ^ where(state.ps));
+  journal_set_ += pair;
+  journal_list_ =
+      journal::Mix(journal_list_ ^ pair ^ (uint64_t(state.primitive) << 32 | state.count));
+  uint64_t after[kJournalCounters];
+  JournalCounters(after);
+  if (std::memcmp(before, after, sizeof(after)) == 0) [[likely]]
+    return;
+  const DrawRenderer::LastDraw last = draw_->last_draw();
+  const SurfaceRegs surface = SurfaceRegsFromRegisters(state.regs);
+  journal::Event e;
+  e.frame = frame_index_;
+  e.vs = last.vs;
+  e.ps = last.ps;
+  e.draw = last.index;
+  e.guest_draw = uint32_t(stats_.draws - 1);
+  e.surface_info = surface.surface_info;
+  e.color_info = surface.color_info[0];
+  e.depth_info = surface.depth_info;
+  e.count = state.count;
+  e.primitive = uint8_t(state.primitive);
+  for (uint32_t i = 0; i < kJournalCounters; ++i) {
+    if (after[i] == before[i]) continue;
+    e.kind = journal::Kind(uint32_t(journal::Kind::kPending) + i);
+    journal::Note(e);
+  }
+}
+
+void NativeRenderer::JournalFrame(const FrameStats& s, uint64_t frame_ns, bool classic,
+                                  bool shown) {
+  const DrawRenderer::Stats& ds = draw_->stats();
+  const TextureCache::Stats& ts = textures_->stats();
+  journal::Row r;
+  r.frame = frame_index_ - 1;
+  r.t_us = NowNs() / 1000;
+  r.frame_us = uint32_t(std::min<uint64_t>(frame_ns / 1000, UINT32_MAX));
+  r.gpu_us = uint32_t(std::min<uint64_t>(device_->gpu_busy_ns() / 1000, UINT32_MAX));
+  r.classic = classic;
+  r.shown = shown;
+  r.menu = hud::MenuOpen();
+  r.front_base = present_->front_buffer_found() ? present_->front_buffer_base() : 0;
+  if (!classic) {
+    r.draws = uint32_t(s.draws);
+    r.host_draws = uint32_t(ds.draws);
+    r.clears = uint32_t(s.clears);
+    r.resolves = uint32_t(s.resolves);
+    r.skipped = uint32_t(ds.skipped);
+    r.pending = uint32_t(ds.pso_pending);
+    r.generic = uint32_t(ds.pso_generic);
+    r.failed = uint32_t(ds.failed);
+    r.unsupported = uint32_t(ds.unsupported);
+    r.state_fail = uint32_t(s.state_fail);
+    r.tex_missing = uint32_t(ds.textures_missing);
+    r.tex_stale = uint32_t(ds.textures_stale);
+    r.test_skipped = uint32_t(ds.test_skipped);
+    r.pso_created = uint32_t(ds.pso_created);
+    r.translations = uint32_t(ds.translations);
+    r.watch_faults = uint32_t(ds.watch_faults);
+    r.upload_kb = uint32_t(ds.upload_bytes / 1024);
+    r.held = uint8_t(s.frames_held);
+    r.partial = uint8_t(ds.frames_partial);
+    r.generated = uint8_t(s.generated);
+    r.pad = s.pad;
+    r.list_hash = journal_list_;
+    r.set_hash = journal_set_;
+  }
+  r.tex_uploads = uint32_t(ts.uploads - journal_tex_uploads_);
+  r.tex_created = uint32_t(ts.created - journal_tex_created_);
+  journal_tex_uploads_ = ts.uploads;
+  journal_tex_created_ = ts.created;
+  journal_list_ = journal_set_ = 0;
+  journal::EndFrame(r);
 }
 
 void NativeRenderer::FindCamera(const DrawState& state) {
@@ -1950,6 +2049,7 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
   if (!queue_)
     stats_.hook_ns = stats_.draw_ns + stats_.clear_ns + stats_.resolve_ns + stats_.swap_ns;
   WriteCsvRow(stats_, t1 - frame_start_ns_);
+  if (journal_) JournalFrame(stats_, t1 - frame_start_ns_, false, shown);
   AddToStatsLog(stats_, t1 - frame_start_ns_);
   ResetFrameCounters();
   frame_start_ns_ = t1;

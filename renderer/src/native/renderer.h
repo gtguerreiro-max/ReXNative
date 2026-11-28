@@ -402,6 +402,18 @@ class NativeRenderer {
   std::vector<ID3D12CommandList*> upload_lists_;  // CloseUploadLists'
   struct Csv;
   std::unique_ptr<Csv> csv_;
+  // The frame journal (journal.h): on or off for the run, this frame's draw list hashes, and the
+  // texture counters at the last frame's end.
+  static constexpr uint32_t kJournalCounters = 7;
+  bool journal_ = false;
+  uint64_t journal_list_ = 0, journal_set_ = 0;
+  uint64_t journal_tex_uploads_ = 0, journal_tex_created_ = 0;
+  // After a draw: its share of the list hashes, and an event for each fault it counted (`before`:
+  // JournalCounters before it).
+  void JournalCounters(uint64_t* out) const;
+  void JournalDraw(const DrawState& state, const uint64_t* before);
+  // At the frame's end (ExecuteSwap, ExecuteClassicSwap): its row.
+  void JournalFrame(const FrameStats& s, uint64_t frame_ns, bool classic, bool shown);
   // This port: the front end's frame limit (--rexnative_menu_fps), on the guest thread at
   // each Swap; returns the time it waited.
   uint64_t FrontEndLimit();

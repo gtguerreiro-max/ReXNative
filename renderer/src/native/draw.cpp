@@ -87,6 +87,10 @@ REXCVAR_DEFINE_INT32(rexnative_pipeline_hold_min, 8, "ReXNative",
                      "pipelines are still compiling, as on a scene's first frame; a frame with "
                      "fewer is shown without those draws, which appear a frame or a few later, "
                      "so a new effect mid-game does not stutter (1: hold every such frame)");
+REXCVAR_DEFINE_INT32(rexnative_journal_test_skip, 0, "ReXNative",
+                     "Debug: every this many frames, leave out one draw of the frame (another each "
+                     "time) and note it in the frame journal: a glitch of one frame made on "
+                     "purpose, to measure what scripts/triage.py finds (0: off; live)");
 REXCVAR_DEFINE_BOOL(rexnative_generic_pipelines, true, "ReXNative",
                     "With --rexnative_async_pipelines, a draw whose bool or texture-sign "
                     "specialization is still compiling uses the pipeline of its unspecialized "
@@ -1397,6 +1401,13 @@ struct DrawRenderer::Impl {
     kDebugNoAnchor16 = 4194304,  // motion: no first vertex of 16-bit components
   };
   uint32_t debug_mask = 0, debug_max_draws = 0, frame_draws = 0, debug_poll = 0;
+  // The last Draw's shaders and index, for the journal (DrawRenderer::last_draw).
+  const DxbcShader* last_vs = nullptr;
+  const DxbcShader* last_ps = nullptr;
+  uint32_t last_index = ~0u;
+  // --rexnative_journal_test_skip: the frame's draw to leave out (~0u: none), and how many were
+  // left out so far.
+  uint32_t test_skip_draw = ~0u, test_skips = 0;
   std::atomic<bool> upload_every_draw{false};  // kDebugUploadEveryDraw, for RequestRange's thread
   uint32_t debug_skip_from = 0, debug_skip_to = 0;
   std::string debug_path;  // empty without --rexnative_capture_dir: not polled
@@ -4937,6 +4948,8 @@ void DrawRenderer::Impl::FillSystemConstants(const DrawState& s, const RegisterF
 void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   CommandStream* list = r.command_list();
   SyncListFrame();
+  last_vs = last_ps = nullptr;
+  last_index = ~0u;
   // A skipped draw counts in the stats and, with the draw log on, says why there (before the
   // index of the next draw it logs).
   auto skip = [&](const char* why) {
@@ -4999,6 +5012,8 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   }
   DxbcShader* vs = prep ? prep->vs : LoadShader(vs_memo, vs_last, s.vs, xenos::ShaderType::kVertex);
   DxbcShader* ps = prep ? prep->ps : LoadShader(ps_memo, ps_last, s.ps, xenos::ShaderType::kPixel);
+  last_vs = vs;
+  last_ps = ps;
   if (!vs) {
     ++stats.failed;
     return;
@@ -5372,6 +5387,11 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
     }
   }
   const uint32_t draw_index = frame_draws++;
+  last_index = draw_index;
+  if (draw_index == test_skip_draw) [[unlikely]] {
+    ++stats.test_skipped;
+    return;
+  }
   dbg::Event event(list, "d{} prim {} n {} vs {:016X} ps {:016X}{}", draw_index,
                    uint32_t(s.primitive), s.count, vs_generic->GetUcodeDataHash(),
                    ps_generic ? ps_generic->GetUcodeDataHash() : 0,
@@ -6035,6 +6055,12 @@ void DrawRenderer::InvalidateListState(ListBreak why) {
                  impl_->frame_draws);
 }
 
+DrawRenderer::LastDraw DrawRenderer::last_draw() const {
+  const Impl& m = *impl_;
+  return {m.last_vs ? m.last_vs->GetUcodeDataHash() : 0,
+          m.last_ps ? m.last_ps->GetUcodeDataHash() : 0, m.last_index};
+}
+
 std::pair<uint64_t, uint64_t> DrawRenderer::ShaderHashes(const DrawPrep& prep) {
   return {prep.vs ? prep.vs->GetUcodeDataHash() : 0, prep.ps ? prep.ps->GetUcodeDataHash() : 0};
 }
@@ -6089,6 +6115,18 @@ bool DrawRenderer::FrameIncomplete() const {
 
 void DrawRenderer::EndFrame(uint64_t completed_fence) {
   impl_->WaitForPipelines();  // after the frame's submission: the GPU runs it meanwhile
+  // The next frame's draw to leave out now and then (--rexnative_journal_test_skip; frame_index
+  // counted up already): one of as many as this frame had, another each time (a draw that shows,
+  // or one hidden behind others: what scripts/triage.py finds of both is what it is measured by).
+  {
+    Impl& m = *impl_;
+    const int32_t every = REXCVAR_GET(rexnative_journal_test_skip);
+    m.test_skip_draw = ~0u;
+    if (every > 0 && m.frame_draws > 0 && renderer_.frame_index() % uint64_t(every) == 0) {
+      const uint32_t k = m.test_skips++;
+      m.test_skip_draw = uint32_t((uint64_t(k) * 2654435761u + 977) % m.frame_draws);
+    }
+  }
   // Texture filtering as it is now (the settings menu's, or the game's settings file changed
   // while it runs): the next frame's draws take it. Their samplers are kept by key, the new
   // ones made as draws need them (2048 in the heap; a game uses a few hundred at most).

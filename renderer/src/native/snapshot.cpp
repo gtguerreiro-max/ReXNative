@@ -1,5 +1,6 @@
 #include "snapshot.h"
 
+#include "journal.h"
 #include "log.h"
 #include "trace.h"
 
@@ -93,6 +94,7 @@ bool Due(uint64_t frame) {
       g_state.store(kIdle, std::memory_order_release);
       REXLOG_WARN("ReXNative snapshot: no picture of the frame within 4 s ({})", g_dir.string());
       SetMessage("Snapshot: the trace was saved, the picture was not");
+      journal::RequestDump(g_dir);
     }
     return false;
   }
@@ -107,8 +109,9 @@ bool Due(uint64_t frame) {
   const bool classic = REXCVAR_GET(rexnative_classic);
   if (!classic) trace::RecordNext(kTraceFrames, g_dir);
   if (std::FILE* f = _wfopen((g_dir / "snapshot.txt").c_str(), L"w")) {
-    std::fprintf(f, "frame %llu\nrenderer %s\ntrace frames %d\n", (unsigned long long)frame,
-                 classic ? "classic" : "native", classic ? 0 : kTraceFrames);
+    std::fprintf(f, "frame %llu\nrenderer %s\ntrace frames %d\njournal %s\n",
+                 (unsigned long long)frame, classic ? "classic" : "native",
+                 classic ? 0 : kTraceFrames, journal::On() ? "yes" : "no");
     std::fclose(f);
   }
   return true;
@@ -127,6 +130,9 @@ void Taken(uint64_t frame) {
   if (g_state.load(std::memory_order_relaxed) != kCapturing) return;
   g_state.store(kIdle, std::memory_order_release);
   REXLOG_INFO("ReXNative snapshot: frame {} into {}", frame, g_dir.string());
+  // The journal of the seconds before (its pictures leave out the frames while the settings menu
+  // was up) with the frames the trace holds: written once the trace has them.
+  journal::RequestDump(g_dir, REXCVAR_GET(rexnative_classic) ? 0 : kTraceFrames + 1);
   SetMessage("Snapshot saved. Send it with Report a problem in the ReXNative Manager");
 }
 

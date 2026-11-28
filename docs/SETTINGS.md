@@ -6,7 +6,7 @@
 |---|---|---|
 | F1 | Back + Start (the Deck: View + Menu) | the settings HUD |
 | in the HUD: Page Up / Page Down, Q / E | in the HUD: LB / RB | the HUD's previous or next page |
-| | in the HUD: Y (or its Snapshot button) | a debug snapshot for a report: the frame and a trace of the next frames, in `snapshots\` beside the executable ([DEBUGGING.md](DEBUGGING.md#snapshots-from-the-player)) |
+| | in the HUD: Y (or its Snapshot button) | a debug snapshot for a report: the frame and a trace of the next frames, with the frame journal of the seconds before (`rexnative_journal`, on by default), in `snapshots\` beside the executable ([DEBUGGING.md](DEBUGGING.md#snapshots-from-the-player)) |
 | F9 | | switch between ReXNative and ReXGlue's Xenos GPU emulation (the HUD's Renderer too) |
 | F7 | | the upscaler on or off |
 | F8 | | show the upscaler's inputs |

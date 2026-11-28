@@ -6,6 +6,7 @@
 #include "d3d_state.h"
 #include "draw.h"
 #include "frame_pacer.h"
+#include "journal.h"
 #include "log.h"
 #include "present.h"
 #include "render_targets.h"
@@ -49,6 +50,10 @@ REXCVAR_DEFINE_INT32(rexnative_trace_play_fps, 30, "ReXNative",
 REXCVAR_DEFINE_BOOL(rexnative_trace_play_dump, false, "ReXNative",
                     "Debug: capture every frame of the last time through a played trace "
                     "(--rexnative_capture_dir, with --rexnative_trace_play_loops)");
+REXCVAR_DEFINE_STRING(rexnative_trace_play_journal, "", "ReXNative",
+                      "Debug: with --rexnative_trace_play_loops, write the frame journal of the "
+                      "played frames (journal.csv, events.csv, tiles.bin, thumbs.bin) into this "
+                      "folder at the end, for scripts/triage.py");
 REXCVAR_DEFINE_STRING(rexnative_trace_play_stale, "", "ReXNative",
                       "Debug: <address>,<width>,<height>[;...] (addresses in hex): before a played "
                       "trace, an empty image resolved into a texture at each, as a game's earlier "
@@ -468,6 +473,7 @@ void NativeRenderer::PlayTrace(uint8_t* base) {
   }
   const int32_t loops = REXCVAR_GET(rexnative_trace_play_loops);
   const bool dump = REXCVAR_GET(rexnative_trace_play_dump) && loops > 0;
+  const std::string journal_dir = loops > 0 ? REXCVAR_GET(rexnative_trace_play_journal) : "";
   const std::string control = REXCVAR_GET(rexnative_d3d_control);
   // A dump's last captures are read back while the frames after them are drawn: once more through.
   const int32_t total = loops + (dump ? 1 : 0);
@@ -571,6 +577,10 @@ void NativeRenderer::PlayTrace(uint8_t* base) {
           s.hand_over = false;
           s.capture_request = dump && loop == loops - 1 ? 1 : -1;
           stats_.guest_swap_ns = NowNs();
+          // The journal of every frame played, after the last one (its row is written at the
+          // end of this Swap; the pictures once the list is submitted, below).
+          if (!journal_dir.empty() && loop == total - 1 && &r == &records.back())
+            journal::RequestDump(journal_dir);
           ExecuteSwap(s);
           if (!Live()) {
             REXLOG_ERROR("ReXNative trace: the renderer failed; the player stops");
@@ -608,6 +618,15 @@ void NativeRenderer::PlayTrace(uint8_t* base) {
   // 2.5 s wait left Limbo's last PNGs empty on a busy PC, 2026-11-23).
   device_->WaitIdle();
   if (present_) present_->FinishShots();
+  if (!journal_dir.empty()) {
+    if (present_) {
+      present_->DumpJournalNow();
+      uint64_t wait_ns = 0;
+      SubmitAndWait(&wait_ns);
+      present_->FinishJournal();
+    }
+    journal::Flush();
+  }
   REXLOG_INFO("ReXNative trace: played {} times; exit", loops);
   TerminateProcess(GetCurrentProcess(), 0);
 }
