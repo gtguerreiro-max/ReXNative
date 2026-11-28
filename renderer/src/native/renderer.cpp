@@ -777,7 +777,17 @@ uint64_t NativeRenderer::frame_fence() const { return device_->frame_fence(); }
 void NativeRenderer::SwitchUpscaler(bool on) {
   if (on && !upscaler_) {
     upscaler_ = std::make_unique<Upscaler>();
-    upscaler_->set_output_scale(rt_->resolution_scale());
+    // The screen's real scale (RenderTargets::ScreenScale), which the scene must match.
+    const RenderScale screen = rt_->ScreenScale();
+    const uint32_t out_scale =
+        screen.den[0] == 1 && screen.num[0] == screen.num[1] && screen.den[1] == 1
+            ? screen.num[0]
+            : rt_->resolution_scale();
+    if (out_scale != rt_->resolution_scale())
+      REXLOG_INFO("ReXNative upscaler: at {}x, the screen's scale (its targets were made at it "
+                  "before the scene was learned), not the resolution scale's {}x",
+                  out_scale, rt_->resolution_scale());
+    upscaler_->set_output_scale(out_scale);
     if (!upscaler_->Initialize(device_->device())) {
       REXLOG_ERROR("ReXNative: upscaler unavailable; the scene keeps its MSAA");
       upscaler_.reset();

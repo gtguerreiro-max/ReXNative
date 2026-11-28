@@ -324,6 +324,14 @@ class RenderTargets {
     base_scale_ = {{scale, scale}, {1, 1}};
   }
   uint32_t resolution_scale() const { return resolution_scale_; }
+  // The scale the screen is really drawn at: that of the scene's own 1x colour target, the
+  // most recently used, when it has one; the resolution scale otherwise. A scene learned at run
+  // time with a pitch other than the game layer's (Halo CEA: 1200, not 1280) leaves the targets of
+  // its pitch made before it at 1x, and they stay in use: the screen, its post-processing and the
+  // front buffer at 1x whatever the resolution scale. The upscaler takes this scale, not the
+  // resolution scale: at 2x over that 1x screen, Halo CEA's scene came out at 2x and its passes at
+  // 1x read a corner of it (the ship unlit, outlines in the top-left quarter).
+  RenderScale ScreenScale() const;
   // Between frames: the overridden targets' scale from the next frame on, at most OverrideScene's.
   // Their content keeps its old scale; the scene clears them every frame before it draws.
   void SetSceneScale(const RenderScale& scale);

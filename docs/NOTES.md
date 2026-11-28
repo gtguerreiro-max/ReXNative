@@ -980,6 +980,19 @@ The logs of The Bureau, Brothers, Midnight Club: Los Angeles, Syndicate, SSX and
 show the same aliasing of a float surface; where the upscaled resolve is one of them, it takes
 this path too.
 
+## The upscaler at the screen's real scale
+
+Halo: Combat Evolved Anniversary with DLAA or DLSS 5 (2026-11-28): its opening cutscene showed the
+ship black, ghosts, and its shading and outlines in the top-left quarter of the picture only. Its
+scene is learned at run time (pitch 1200, not the game layer's 1280), and only targets made after
+that take the resolution scale: the screen's targets, made before, stay at 1x, its passes and
+the front buffer with them. Its 2x was always 1x. The upscaler took the resolution scale, so its
+scene came out at 2x and Halo's half-resolution passes, at 1x, read its top-left quarter. The upscaler
+now takes the scale of the scene's own 1x colour target, the most recently used
+(RenderTargets::ScreenScale), and the log says so when that is not the resolution scale: DLAA at
+1152x648, the cutscene whole. Making those targets again at 2x once the scene is learned left the
+stock renderer's picture wrong the same way (the passes made at 1x before it), so Halo stays at 1x.
+
 ## A D3D older than every reference
 
 Geometry Wars: Retro Evolved (2005) links D3D 2.0.2135, older than any reference's (Castlevania:
@@ -1282,9 +1295,13 @@ turn is in the game's matrices), so the depth does: the ground near the camera i
 of an upright picture, the horizon and the sky far at the top, and a top-down camera has its
 far side at the top too. The encode measures how near the scene is in its top and bottom 30 %
 as drawn (one 8x8 group in four, into the exposure buffer), the renderer reads it every 30
-frames, and one band at least twice as near as the other turns the picture (two readings to
-decide, three to change its mind; a 2D scene at one depth gives none and stays upright). Forza
-Horizon: nearness 0.077 at the top, 0.001 at the bottom. The model gets the picture, its depth
+frames, and one band at least four times as near as the other and 0.01 nearer turns the picture
+(three readings in a row to decide, ten to change its mind; a 2D scene at one depth gives none
+and stays upright). Forza Horizon: nearness 0.077 at the top, 0.001 at the bottom. At first one
+band twice as near and two or three readings decided: Halo CEA, drawn upright, read upside down
+for three seconds as Keyes looks out of the bridge (0.0039 at the top, its ceiling, 0.0006 at the
+bottom, space) and in its menu (0.0206, 0.0066), and the model's depth and motion turned under
+the upright finished image. The model gets the picture, its depth
 and its motion (negated) upright, its history starts over when that changes, and its change
 goes back the way the scene is drawn. The viewport's signs are still counted
 (`Upscaler::NoteSceneViewport`): a mirror left to right, which the depth cannot tell, comes from

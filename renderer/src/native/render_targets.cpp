@@ -1339,6 +1339,17 @@ bool RenderTargets::ColorPass(CommandStream* list, RenderTarget* src, RenderTarg
   return true;
 }
 
+RenderScale RenderTargets::ScreenScale() const {
+  const uint32_t pitch = ScenePitch();
+  const RenderTarget* best = nullptr;
+  for (const auto& [key, rt] : targets_) {
+    if ((key >> kOverriddenKeyBit & 1) || rt->depth || rt->pitch != pitch || rt->edram_samples != 1)
+      continue;
+    if (!best || rt->last_frame > best->last_frame) best = rt.get();
+  }
+  return best ? best->scale : base_scale_;
+}
+
 void RenderTargets::BeginFrame(uint64_t frame, uint64_t frame_fence, uint64_t completed_fence) {
   frame_ = frame;
   frame_fence_ = frame_fence;

@@ -1030,11 +1030,16 @@ void NeuralPass::ReadScene(CommandStream* list, uint64_t frame) {
 void NeuralPass::NoteDepthBands(uint32_t top_sum, uint32_t top_count, uint32_t bottom_sum,
                                 uint32_t bottom_count) {
   if (top_count < 256 || bottom_count < 256) return;
-  // How near each band is on average (0 the far plane): one at least twice as near as the
-  // other, and not both at the far plane (a sky, a flat 2D scene), is a reading.
+  // How near each band is on average (0 the far plane): one at least four times as near as the
+  // other and 0.01 nearer, so not both at the far plane (a sky, a flat 2D scene), is a reading.
+  // The ground under a car is that near (Forza Horizon: 0.077 at the top as drawn, 0.001 at the
+  // bottom); a ship's hull or a ceiling over a cutscene's camera, with space or a far room under
+  // it, is not (Halo CEA: 0.0039 and 0.0006 as Keyes looks out of the bridge, 0.0206 and 0.0066
+  // in the menu). At twice as near and 0.002 those turned Halo's picture upside down for seconds:
+  // the finished image upright and the model's depth and motion turned under it.
   const float top = float(top_sum) / 16.0f / float(top_count);
   const float bottom = float(bottom_sum) / 16.0f / float(bottom_count);
-  int reading = top > 2.0f * bottom + 0.002f ? 1 : bottom > 2.0f * top + 0.002f ? 0 : -1;
+  int reading = top > 4.0f * bottom + 0.01f ? 1 : bottom > 4.0f * top + 0.01f ? 0 : -1;
   if (reading < 0) return;
   const int now = depth_flip_y_ >= 0 ? depth_flip_y_ : int(viewport_flip_y_);
   if (reading == now) {
@@ -1042,9 +1047,10 @@ void NeuralPass::NoteDepthBands(uint32_t top_sum, uint32_t top_count, uint32_t b
     if (depth_flip_y_ < 0) depth_flip_y_ = now;
     return;
   }
-  // Two readings in a row decide at first, three once it is known (a scene that looks down a
-  // cliff, a ceiling: one reading is no proof).
-  if (++depth_flip_votes_ < (depth_flip_y_ < 0 ? 2 : 3)) return;
+  // A game that turns its picture does so in all its scenes, while a camera looks up at a ceiling
+  // or down a cliff for seconds: three readings in a row decide at first (90 frames), ten change
+  // the way known (300 frames).
+  if (++depth_flip_votes_ < (depth_flip_y_ < 0 ? 3 : 10)) return;
   depth_flip_votes_ = 0;
   depth_flip_y_ = reading;
   REXLOG_INFO("ReXNative DLSS 5: the scene's depth is nearest at the {} of the picture as drawn "
