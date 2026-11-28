@@ -95,6 +95,17 @@ well, from the next frame (it waited for a restart before).
   `rexnative.frame_generation_debug` its debug view (DEBUGGING.md);
   `rexnative.frame_generation_sharpness` (0.5, 0 to 1, 0 off) sharpens the generated frames
   where the scene moves, to the real frames' detail (NOTES.md).
+  **Reprojection (experimental)**, the page's third choice for frame generation
+  (`rexnative.frame_generation_extrapolate`): no FidelityFX. The frame made is the one after
+  the game's, not the one before it: the game's frame moved half a frame on along its motion
+  vectors (`rexnative.frame_generation_ahead`, 0.5), presented after it, so the game's frame
+  is not held back and is shown a refresh sooner than with AMD FSR, at the same pace. What the
+  moved frame uncovers (a turn's edge, the background behind a moving object) is taken from
+  around it, and a sudden change of motion overshoots for one frame. The HUD stays still where
+  the HUD-less copy works; where the copy differs from the image in more than a quarter of its
+  pixels (Halo CEA), the whole image moves, HUD included (the log says so). Made for a 60 Hz
+  screen (the Steam Deck): on a faster one each game frame is shown for one refresh and the
+  moved one for the rest, still at the game's pace.
 - **DLSS 5 page:** DLSS 5 (`rexnative.dlss5`, NVIDIA RTX) runs inside the upscaler; with the
   upscaler off it brings it on as DLAA at the game's resolution. The page picks a look, one set
   of DLSS 5's settings per kind of game (Cinematic,

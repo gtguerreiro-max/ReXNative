@@ -47,6 +47,14 @@
 // Release drops it (its images and FidelityFX's, about 60 MB at 1280x800) and the frames are
 // presented alone again, the pacer back at the display's rate.
 //
+// Experimental, --rexnative_frame_generation_extrapolate (the settings HUD's "Reprojection"):
+// no FidelityFX. The frame made is the one after this frame, not the one before it: this frame's
+// HUD-less image moved --rexnative_frame_generation_ahead frames on along the scene's motion
+// vectors (Extrapolate), the HUD put back still (CompositeHud), and presented after the frame. The
+// pace is the same (two presents a frame), but the frame is shown a refresh sooner: interpolation
+// holds it back behind the frame generated before it. What the moved frame uncovers is not in
+// it (a turn's edge, the background behind a moving object) and is filled from around it.
+//
 // Threading: the thread that records the frames (NativeRenderer::Execute*) but the FidelityFX
 // dispatches, which run on the device's command stream (command_stream.h); the context is made
 // again and released only with the stream idle (Resize, Release).
@@ -65,6 +73,15 @@
 #include <vector>
 
 namespace rexnative {
+
+// The scene's depth for the extrapolation (Upscaler::SceneInputs): NON_PIXEL_SHADER_RESOURCE, the
+// render size at its top left, read through `srv_format` (its depth plane).
+struct FrameGenerationDepth {
+  ID3D12Resource* depth = nullptr;
+  DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
+  bool inverted = true;                 // reversed: 1 at the near plane
+  bool flip_x = false, flip_y = false;  // the scene drawn mirrored, upside down
+};
 
 class FrameGeneration {
  public:
@@ -93,7 +110,15 @@ class FrameGeneration {
   // last call: FidelityFX generates no frame from them, only a copy of the frame after.
   uint64_t TakeResets() { return std::exchange(resets_, 0); }
   // Whether Prepare recorded frame `frame`, which is then drawn into image() and generated.
-  bool prepared(uint64_t frame) const { return context_ && prepared_frame_ == frame; }
+  bool prepared(uint64_t frame) const {
+    return (context_ || extrapolating_) && prepared_frame_ == frame;
+  }
+  // Experimental (--rexnative_frame_generation_extrapolate): the frame Generate makes is not
+  // FidelityFX's between the frame before and this one but ReXNative's after this one
+  // (Extrapolate). EndFrame presents it after the frame (D3D12Device::SetGeneratedFrame's
+  // `after`): nothing waits for the next frame, and the frame is shown a refresh sooner than
+  // with FidelityFX's, at the same pace.
+  bool generated_after() const { return extrapolating_; }
   // The frame's image: the back buffers' size and format, in PRESENT outside the frame's draws.
   ID3D12Resource* image() const { return image_.Get(); }
   D3D12_CPU_DESCRIPTOR_HANDLE image_rtv() const { return Rtv(0); }
@@ -126,14 +151,16 @@ class FrameGeneration {
     return copy_frame_ == frame ? copy_ : nullptr;
   }
 
+  using SceneDepth = FrameGenerationDepth;
   // After frame `frame` was drawn into image() and, with `hudless`, into hudless(), `rect` the
-  // scene's part of it: records the generation of the frame before it into `list`. Returns that
-  // frame (image()'s size, format and state); a failure, on the stream's thread, is logged once.
+  // scene's part of it: records the generation of the frame before it into `list` (extrapolating:
+  // of the frame after it, from `motion` and `depth`). Returns that frame (image()'s size, format
+  // and state); a failure, on the stream's thread, is logged once.
   // `motion`: the scene's motion vectors (NON_PIXEL_SHADER_RESOURCE, R16G16_FLOAT, UV, of
   // motion_width x motion_height), for the sharpening (CompositeHud); null: none.
   ID3D12Resource* Generate(CommandStream* list, uint64_t frame, FfxApiRect2D rect, bool hudless,
                            ID3D12Resource* motion = nullptr, uint32_t motion_width = 0,
-                           uint32_t motion_height = 0);
+                           uint32_t motion_height = 0, const SceneDepth& depth = {});
 
   // A capture of frame `frame` (the presenter's, --rexnative_capture_dir), after Generate:
   // records copies of the frame as presented and of the frame generated before it, written to
@@ -156,8 +183,39 @@ class FrameGeneration {
  private:
   // The context and images for back buffers of this size and format, the context with FfxDebug's
   // watermark or not (the driver reads its variable at creation); false (logged) on failure.
-  // depth_inverted: the game's scene depth is reversed (Upscaler::SceneKind).
-  bool Resize(uint32_t width, uint32_t height, bool hdr, bool depth_inverted, bool debug);
+  // depth_inverted: the game's scene depth is reversed (Upscaler::SceneKind). `ffx` false: the
+  // images alone, no FidelityFX context (extrapolating).
+  bool Resize(uint32_t width, uint32_t height, bool hdr, bool depth_inverted, bool debug,
+              bool ffx = true);
+  // The extrapolation (experimental): every pixel of the scene's part of the HUD-less image (or of
+  // the image, without the copy) moved --rexnative_frame_generation_ahead frames further along
+  // its motion vector, into raw_. A gather: each output pixel looks for the pixel that lands on
+  // it, by fixed-point steps along the vectors, each vector taken from the nearest surface
+  // around it (as FSR dilates them), so a near object's edge carries its own motion; the scene's
+  // edge is repeated where a turn reveals what the frame does not hold. CompositeHud then puts
+  // the HUD over it into output_.
+  bool CreateExtrapolatePass();
+  void WriteExtrapolateViews(ID3D12Resource* motion, const SceneDepth& depth);
+  void Extrapolate(CommandStream* list, FfxApiRect2D rect, bool hudless, ID3D12Resource* motion,
+                   uint32_t motion_width, uint32_t motion_height, const SceneDepth& depth);
+  ComPtr<ID3D12RootSignature> extra_signature_;
+  ComPtr<ID3D12PipelineState> extra_pso_;
+  // hudless_'s SRV, image_'s, the motion vectors', the depth's, raw_'s UAV
+  ComPtr<ID3D12DescriptorHeap> extra_heap_;
+  ID3D12Resource* extra_motion_ = nullptr;  // the motion vectors and depth the heap's views are of
+  ID3D12Resource* extra_depth_ = nullptr;
+  DXGI_FORMAT extra_depth_format_ = DXGI_FORMAT_UNKNOWN;
+  bool extra_tried_ = false, extra_ok_ = false;
+  bool extrapolating_ = false;  // the last Prepare's mode
+  bool extra_reset_ = false;    // its frame started over (a cut): shown again, not moved
+  uint32_t extra_logs_ = 0;
+  // The share of pixels where the image and its HUD-less copy differed at the last check
+  // (MeasureHudless), -1 before one. Above kHudlessMaxShare the copy is not the scene without
+  // its HUD (Halo CEA's: 60%, its post-processing after the copy) and CompositeHud would put most
+  // of the real frame back over the extrapolated one: the whole image is extrapolated instead.
+  double hudless_share_ = -1.0;
+  static constexpr double kHudlessMaxShare = 0.25;
+  bool hudless_refused_logged_ = false;
   void Destroy();
   D3D12_CPU_DESCRIPTOR_HANDLE Rtv(uint32_t i) const;
 

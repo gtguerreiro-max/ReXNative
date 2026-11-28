@@ -1,6 +1,7 @@
 // ReXNative renderer: FidelityFX Frame Generation. See frame_generation.h.
 #include "frame_generation.h"
 
+#include "hud/hud.h"
 #include "log.h"
 #include "present_debug.h"
 #include "scene.h"
@@ -25,6 +26,14 @@ REXCVAR_DEFINE_BOOL(rexnative_frame_generation, false, "ReXNative",
                     "OptiScaler puts behind it) before each frame, from the upscaler's depth and "
                     "motion, at half the display's refresh rate: with --rexnative_upscaler "
                     "(bind_upscaler, F7) and the frame pacer (--rexnative)");
+REXCVAR_DEFINE_BOOL(rexnative_frame_generation_extrapolate, false, "ReXNative",
+                    "Experimental, with --rexnative_frame_generation: instead of FidelityFX's "
+                    "frame between the last two, ReXNative's own after the last one (a "
+                    "reprojection: the frame moved along its motion vectors, the HUD kept still), "
+                    "presented after it, so no frame waits for the next one (live)");
+REXCVAR_DEFINE_DOUBLE(rexnative_frame_generation_ahead, 0.5, "ReXNative",
+                      "How far ahead the extrapolated frame is, in frames (0 to 1; 0.5: halfway "
+                      "to the next one, as it is shown at twice the game's frame rate; live)");
 REXCVAR_DECLARE(int32_t, rexnative_resolution_scale);
 
 namespace rexnative {
@@ -334,6 +343,211 @@ void FrameGeneration::CompositeHud(CommandStream* list, FfxApiRect2D rect, bool 
   });
 }
 
+namespace {
+// Extrapolate (experimental), into raw_ (u0) from the HUD-less image or the image (t0), the
+// scene's motion vectors (t1: UV, current -> previous, render size) and depth (t2: the render
+// size at its top left). Each pixel of the generation rect (`origin`, `size`) takes the pixel that
+// lands on it `ahead` frames on, its motion going on as it went: the u with s - ahead * (-mv(s))
+// = u, found by fixed-point steps s = u + ahead * mv(s), each mv the nearest surface's of a pixel
+// and its four neighbours (a near object's edge moves with the object, as FSR dilates its vectors).
+// Where nothing lands (what a turn or a moving object uncovers) the steps settle on a neighbour,
+// and past the scene's edge its last pixels are repeated. `flags`: 1 the scene mirrored, 2 upside
+// down (Upscaler::SceneInputs), 4 its depth reversed.
+constexpr char kExtrapolateHlsl[] = R"(
+Texture2D<float4> image : register(t0);
+Texture2D<float2> motion : register(t1);
+Texture2D<float> depth : register(t2);
+RWTexture2D<float4> moved : register(u0);
+SamplerState linear_clamp : register(s0);
+cbuffer Constants : register(b0) {
+  uint2 origin; uint2 size; uint2 render; float ahead; uint flags; float2 inv_image;
+};
+static const int2 kNeighbours[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+float2 Flip(float2 u) {
+  return float2((flags & 1u) != 0 ? 1.0 - u.x : u.x, (flags & 2u) != 0 ? 1.0 - u.y : u.y);
+}
+int2 Texel(float2 s) { return clamp(int2(s * float2(render)), int2(0, 0), int2(render) - 1); }
+// The motion of the nearest (near) or farthest surface of the pixel at `s` and its four neighbours.
+float2 Motion(float2 s, bool near) {
+  const int2 hi = int2(render) - 1;
+  const int2 c = Texel(s);
+  const bool nearer_up = ((flags & 4u) != 0) == near;  // the depth that wins grows
+  int2 best = c;
+  float d = depth.Load(int3(c, 0));
+  [unroll] for (int i = 0; i < 4; ++i) {
+    const int2 q = clamp(c + kNeighbours[i], int2(0, 0), hi);
+    const float e = depth.Load(int3(q, 0));
+    if (nearer_up ? e > d : e < d) {
+      d = e;
+      best = q;
+    }
+  }
+  return motion.Load(int3(best, 0));
+}
+[numthreads(8, 8, 1)]
+void main(uint2 id : SV_DispatchThreadID) {
+  if (any(id >= size)) return;
+  const float2 u = Flip((float2(id) + 0.5) / float2(size));
+  float2 s = u;
+  [unroll] for (int i = 0; i < 4; ++i) s = u + ahead * Motion(s, true);
+  // Did a pixel land here? The one found must arrive by its own motion; if not, u is uncovered
+  // (behind a moving object, or what a turn reveals beside a near one): the background's pixel,
+  // found along the farthest surface's motion, instead of the object's edge smeared over it.
+  const float2 miss = (u + ahead * motion.Load(int3(Texel(s), 0)) - s) * float2(render);
+  if (dot(miss, miss) > 1.0) {
+    float2 t = u;
+    [unroll] for (int i = 0; i < 4; ++i) t = u + ahead * Motion(t, false);
+    s = t;
+  }
+  const float2 half_texel = 0.5 / float2(size);
+  const float2 iu = clamp(Flip(s), half_texel, 1.0 - half_texel);
+  moved[origin + id] =
+      image.SampleLevel(linear_clamp, (float2(origin) + iu * float2(size)) * inv_image, 0);
+}
+)";
+}  // namespace
+
+bool FrameGeneration::CreateExtrapolatePass() {
+  if (extra_tried_) return extra_ok_;
+  extra_tried_ = true;
+  ID3D12Device* device = device_.device();
+  const D3D12_DESCRIPTOR_RANGE ranges[3] = {
+      {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
+      {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 1, 0, 0},
+      {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0},
+  };
+  D3D12_ROOT_PARAMETER params[4] = {};
+  for (int i = 0; i < 3; ++i) {
+    params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[i].DescriptorTable = {1, &ranges[i]};
+  }
+  params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  params[3].Constants = {0, 0, 10};
+  D3D12_STATIC_SAMPLER_DESC sampler = {};
+  sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  sampler.MaxLOD = D3D12_FLOAT32_MAX;
+  sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  const D3D12_ROOT_SIGNATURE_DESC rs = {4, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+  ComPtr<ID3DBlob> blob, err;
+  const D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5,
+                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+  if (Failed(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err),
+             "frame generation extrapolation root signature serialize") ||
+      Failed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                         IID_PPV_ARGS(&extra_signature_)),
+             "frame generation extrapolation root signature") ||
+      Failed(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&extra_heap_)),
+             "frame generation extrapolation heap"))
+    return false;
+  const pD3DCompile compile = D3DCompiler();
+  constexpr char kName[] = "rexnative_frame_generation_extrapolate.hlsl";
+  ComPtr<ID3DBlob> code, error;
+  if (!compile || FAILED(compile(kExtrapolateHlsl, sizeof(kExtrapolateHlsl) - 1, kName, nullptr,
+                                 nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                 &code, &error))) {
+    REXLOG_ERROR("ReXNative frame generation: {}: {}", kName,
+                 error ? static_cast<const char*>(error->GetBufferPointer()) : "?");
+    return false;
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = extra_signature_.Get();
+  pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+  extra_ok_ = !Failed(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&extra_pso_)), kName);
+  return extra_ok_;
+}
+
+void FrameGeneration::WriteExtrapolateViews(ID3D12Resource* motion, const SceneDepth& depth) {
+  if (motion == extra_motion_ && depth.depth == extra_depth_ &&
+      depth.srv_format == extra_depth_format_)
+    return;
+  // Frames in flight read the views there (none after Resize, which made the images again).
+  if (extra_motion_ || extra_depth_) device_.WaitIdle();
+  ID3D12Device* device = device_.device();
+  const UINT stride =
+      device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu = extra_heap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+  sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.Texture2D.MipLevels = 1;
+  sd.Format = image_->GetDesc().Format;
+  device->CreateShaderResourceView(hudless_.Get(), &sd, cpu);
+  cpu.ptr += stride;
+  device->CreateShaderResourceView(image_.Get(), &sd, cpu);
+  cpu.ptr += stride;
+  sd.Format = DXGI_FORMAT_R16G16_FLOAT;
+  device->CreateShaderResourceView(motion, &sd, cpu);
+  cpu.ptr += stride;
+  sd.Format = depth.srv_format;
+  device->CreateShaderResourceView(depth.depth, &sd, cpu);
+  cpu.ptr += stride;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+  ud.Format = image_->GetDesc().Format;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device->CreateUnorderedAccessView(raw_.Get(), nullptr, &ud, cpu);
+  extra_motion_ = motion;
+  extra_depth_ = depth.depth;
+  extra_depth_format_ = depth.srv_format;
+}
+
+void FrameGeneration::Extrapolate(CommandStream* list, FfxApiRect2D rect, bool hudless,
+                                  ID3D12Resource* motion, uint32_t motion_width,
+                                  uint32_t motion_height, const SceneDepth& depth) {
+  WriteExtrapolateViews(motion, depth);
+  // Not moved: a cut's frame, and any frame while the settings menu is up (the presenter draws
+  // the menu into the image, and without a usable HUD-less copy it would move with the scene).
+  const float ahead =
+      extra_reset_ || hud::MenuOpen()
+          ? 0.0f
+          : float(std::clamp(REXCVAR_GET(rexnative_frame_generation_ahead), 0.0, 1.0));
+  const float inv_w = 1.0f / float(width_), inv_h = 1.0f / float(height_);
+  uint32_t c[10] = {uint32_t(rect.left),  uint32_t(rect.top),     uint32_t(rect.width),
+                    uint32_t(rect.height), motion_width,          motion_height,
+                    0,                     (depth.flip_x ? 1u : 0u) | (depth.flip_y ? 2u : 0u) |
+                                               (depth.inverted ? 4u : 0u),
+                    0,                     0};
+  std::memcpy(&c[6], &ahead, 4);
+  std::memcpy(&c[8], &inv_w, 4);
+  std::memcpy(&c[9], &inv_h, 4);
+  const UINT stride =
+      device_.device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  list->Call([this, c, hudless, stride](CommandStream::List* l) {
+    D3D12_RESOURCE_BARRIER b[3] = {};
+    ID3D12Resource* const res[3] = {hudless_.Get(), image_.Get(), raw_.Get()};
+    const D3D12_RESOURCE_STATES to[3] = {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    for (int i = 0; i < 3; ++i) {
+      b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b[i].Transition.pResource = res[i];
+      b[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b[i].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+      b[i].Transition.StateAfter = to[i];
+    }
+    l->ResourceBarrier(3, b);
+    ID3D12DescriptorHeap* heaps[] = {extra_heap_.Get()};
+    l->SetDescriptorHeaps(1, heaps);
+    l->SetComputeRootSignature(extra_signature_.Get());
+    l->SetPipelineState(extra_pso_.Get());
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = extra_heap_->GetGPUDescriptorHandleForHeapStart();
+    D3D12_GPU_DESCRIPTOR_HANDLE source = gpu;
+    source.ptr += hudless ? 0 : stride;
+    D3D12_GPU_DESCRIPTOR_HANDLE inputs = gpu;
+    inputs.ptr += 2 * UINT64(stride);
+    D3D12_GPU_DESCRIPTOR_HANDLE target = gpu;
+    target.ptr += 4 * UINT64(stride);
+    l->SetComputeRootDescriptorTable(0, source);
+    l->SetComputeRootDescriptorTable(1, inputs);
+    l->SetComputeRootDescriptorTable(2, target);
+    l->SetComputeRoot32BitConstants(3, 10, c, 0);
+    l->Dispatch((c[2] + 7) / 8, (c[3] + 7) / 8, 1);
+    for (D3D12_RESOURCE_BARRIER& x : b)
+      std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    l->ResourceBarrier(3, b);
+  });
+}
+
 void FrameGeneration::Release() {
   if (!context_ && !image_) return;
   device_.WaitIdle();
@@ -353,9 +567,12 @@ void FrameGeneration::Destroy() {
 }
 
 bool FrameGeneration::Resize(uint32_t width, uint32_t height, bool hdr, bool depth_inverted,
-                             bool debug) {
-  if (context_ && width == width_ && height == height_ && hdr == hdr_ &&
+                             bool debug, bool ffx) {
+  if (ffx && context_ && width == width_ && height == height_ && hdr == hdr_ &&
       depth_inverted == depth_inverted_ && debug == debug_)
+    return true;
+  // Extrapolating: the images alone (an interpolation's context is dropped with them).
+  if (!ffx && image_ && !context_ && width == width_ && height == height_ && hdr == hdr_)
     return true;
   device_.WaitIdle();
   Destroy();
@@ -388,6 +605,18 @@ bool FrameGeneration::Resize(uint32_t width, uint32_t height, bool hdr, bool dep
   device->CreateRenderTargetView(image_.Get(), nullptr, image_rtv());
   device->CreateRenderTargetView(hudless_.Get(), nullptr, hudless_rtv());
   if (CreateHudPass()) WriteHudViews();
+  // The extrapolation's views of the new images, written at its next pass.
+  extra_motion_ = extra_depth_ = nullptr;
+  if (!ffx) {
+    width_ = width;
+    height_ = height;
+    hdr_ = hdr;
+    depth_inverted_ = depth_inverted;
+    debug_ = debug;
+    REXLOG_INFO("ReXNative frame generation: extrapolation (experimental) {}x{}{}", width, height,
+                hdr ? " HDR10" : "");
+    return true;
+  }
 
   ffxCreateBackendDX12Desc backend = {};
   backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
@@ -451,6 +680,20 @@ void FrameGeneration::Prepare(uint64_t frame, CommandStream* list, const FfxApiR
                               FfxApiFloatCoords2D jitter, FfxApiFloatCoords2D motion_scale,
                               const FfxCamera& camera, float frame_ms, bool reset,
                               bool depth_inverted) {
+  // Experimental: ReXNative's extrapolation, no FidelityFX (Generate reads the scene's inputs).
+  extrapolating_ = REXCVAR_GET(rexnative_frame_generation_extrapolate);
+  if (extrapolating_) {
+    if (!device_.has_swapchain() || !Resize(device_.width(), device_.height(), device_.hdr(),
+                                            depth_inverted, false, false)) {
+      extrapolating_ = false;
+      return;
+    }
+    // A cut: the motion vectors point into another view, so the frame is shown again as it is.
+    extra_reset_ = reset;
+    resets_ += reset ? 1 : 0;
+    prepared_frame_ = frame;
+    return;
+  }
   if (!api_ && !(api_ = LoadFfxApi())) {
     REXNATIVE_WARN_ONCE("ReXNative frame generation: unavailable without the FidelityFX loader");
     return;
@@ -484,7 +727,7 @@ void FrameGeneration::Prepare(uint64_t frame, CommandStream* list, const FfxApiR
 
 void FrameGeneration::Capture(CommandStream* list, uint64_t frame, uint64_t fence,
                               std::filesystem::path dir, bool hudless, ID3D12Resource* motion) {
-  if (!context_ || captures_.size() >= 16) return;
+  if ((!context_ && !extrapolating_) || !image_ || captures_.size() >= 16) return;
   ID3D12Device* device = device_.device();
   PendingCapture c;
   c.frame = frame;
@@ -555,7 +798,7 @@ void FrameGeneration::Capture(CommandStream* list, uint64_t frame, uint64_t fenc
 }
 
 void FrameGeneration::MeasureHudless(CommandStream* list, uint64_t frame, uint64_t fence) {
-  if (measure_.pending || ++measured_frames_ < 15 || !context_) return;
+  if (measure_.pending || ++measured_frames_ < 15 || (!context_ && !extrapolating_)) return;
   measured_frames_ = 0;
   Measure& m = measure_;
   if (!m.image) {
@@ -646,6 +889,7 @@ void FrameGeneration::FinishCaptures(uint64_t completed_fence) {
   if (measure_.pending && measure_.fence <= completed_fence) {
     measure_.pending = false;
     const double d = HudlessDifference();
+    hudless_share_ = d;
     const Measure& m = measure_;
     // Most of the image differs: the blended draws up to the copy point are full-screen passes
     // (a HUD covers less). Learn them; the next frames copy after them.
@@ -730,7 +974,39 @@ void FrameGeneration::FinishCaptures(uint64_t completed_fence) {
 
 ID3D12Resource* FrameGeneration::Generate(CommandStream* list, uint64_t frame, FfxApiRect2D rect,
                                           bool hudless, ID3D12Resource* motion,
-                                          uint32_t motion_width, uint32_t motion_height) {
+                                          uint32_t motion_width, uint32_t motion_height,
+                                          const SceneDepth& depth) {
+  if (extrapolating_) {
+    // Without the scene's inputs (the upscaler skipped this frame's scene) or the passes, the
+    // frame is shown twice: still the pace frame generation sets, no picture made up. A HUD-less
+    // copy that differs from the image in most places is not one (hudless_share_): the whole
+    // image moves then, its HUD with it.
+    const bool copy_usable = hudless_share_ <= kHudlessMaxShare;
+    if (hudless && !copy_usable && !hudless_refused_logged_) {
+      hudless_refused_logged_ = true;
+      REXLOG_INFO("ReXNative frame generation: the HUD-less copy differs from the image in {:.0f}% "
+                  "of its pixels; the extrapolation moves the whole image, HUD included",
+                  100.0 * hudless_share_);
+    }
+    const bool own_hud = hudless && hud_ok_ && copy_usable;
+    if (!motion || !depth.depth || depth.srv_format == DXGI_FORMAT_UNKNOWN ||
+        !CreateExtrapolatePass() || !hud_ok_) {
+      REXNATIVE_LOG_FIRST(4, WARN,
+                          "ReXNative frame generation: frame {} not extrapolated (motion {}, "
+                          "depth {}, passes {}/{})",
+                          frame, motion != nullptr, depth.depth != nullptr, extra_ok_, hud_ok_);
+      return image_.Get();
+    }
+    if (extra_logs_++ < 2)
+      REXLOG_INFO("ReXNative frame generation: extrapolating rect {},{} {}x{} of {}x{} from "
+                  "{}x{} motion, depth {}{}{}{}",
+                  rect.left, rect.top, rect.width, rect.height, width_, height_, motion_width,
+                  motion_height, int(depth.srv_format), depth.inverted ? " reversed" : "",
+                  depth.flip_x ? ", mirrored" : "", depth.flip_y ? ", upside down" : "");
+    Extrapolate(list, rect, own_hud, motion, motion_width, motion_height, depth);
+    CompositeHud(list, rect, own_hud, motion, motion_width, motion_height);
+    return output_.Get();
+  }
   ffxConfigureDescFrameGeneration c = {};
   c.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
   c.frameGenerationEnabled = true;

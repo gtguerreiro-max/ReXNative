@@ -115,12 +115,16 @@ class D3D12Device {
   // the frame draws into the back buffer: until EndFrame, back_buffer() is `image` (the back
   // buffers' size and format, PRESENT state outside EndFrame), which EndFrame copies into the back
   // buffer. SetGeneratedFrame, before EndFrame: EndFrame presents `generated` (the same kind of
-  // image) before the frame, so the frame takes two presents.
+  // image) before the frame, so the frame takes two presents; with `after` (an extrapolated
+  // frame, FrameGeneration::generated_after), after the frame.
   void SetFrameImage(ID3D12Resource* image, D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
     frame_image_ = image;
     frame_image_rtv_ = rtv;
   }
-  void SetGeneratedFrame(ID3D12Resource* generated) { generated_frame_ = generated; }
+  void SetGeneratedFrame(ID3D12Resource* generated, bool after = false) {
+    generated_frame_ = generated;
+    generated_after_ = after;
+  }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   // The swapchain presents HDR10 (kHdrBackBufferFormat): --rexnative_hdr is on and the display
@@ -210,6 +214,7 @@ class D3D12Device {
     std::vector<ID3D12CommandList*> first;
     ID3D12Resource* image = nullptr;      // copied into the back buffers, or null
     ID3D12Resource* generated = nullptr;  // presented before it, or null
+    bool generated_after = false;         // presented after it instead (extrapolated)
     uint32_t presents = 0;
     uint32_t drawn = 0;  // the back buffer the frame drew into (without an image)
     uint64_t fence = 0;
@@ -273,6 +278,7 @@ class D3D12Device {
   ID3D12Resource* frame_image_ = nullptr;  // SetFrameImage's, until EndFrame
   D3D12_CPU_DESCRIPTOR_HANDLE frame_image_rtv_ = {};
   ID3D12Resource* generated_frame_ = nullptr;  // SetGeneratedFrame's, until EndFrame
+  bool generated_after_ = false;               // its `after`
   uint32_t present_interval_ = 1;
   ComPtr<ID3D12Resource> held_image_;  // the back buffers' size and format; its RTV after theirs
   UINT swapchain_flags_ = 0;           // DXGI_SWAP_CHAIN_FLAG_*: creation and every ResizeBuffers

@@ -720,8 +720,13 @@ bool D3D12Device::Present() {
 void D3D12Device::FinishFrame(List* list, const FrameEnd& f) {
   if (stream_failed_.load(std::memory_order_relaxed)) return;
   const uint64_t t0 = NowNs();
+  // The generated frame first, the frame second; an extrapolated one (generated_after) the other
+  // way round.
+  ID3D12Resource* const first_image =
+      f.generated && !f.generated_after ? f.generated : f.image;
+  ID3D12Resource* const then_image = f.generated && f.generated_after ? f.generated : f.image;
   if (f.presents && f.image) {
-    CopyToBackBuffer(list, f.generated ? f.generated : f.image);
+    CopyToBackBuffer(list, first_image);
   } else if (f.presents && f.drawn != swapchain_->GetCurrentBackBufferIndex()) {
     REXNATIVE_LOG_FIRST(1, ERROR,
                    "ReXNative: the frame drew into back buffer {}, the swapchain's is {}",
@@ -732,7 +737,7 @@ void D3D12Device::FinishFrame(List* list, const FrameEnd& f) {
   ok = ok && (!f.presents || Present());
   for (uint32_t i = 1; ok && i < f.presents; ++i) {
     ok = !Failed(list->Reset(allocators_[f.slot].Get(), nullptr), "CommandList::Reset");
-    if (ok) CopyToBackBuffer(list, f.image);
+    if (ok) CopyToBackBuffer(list, then_image);
     ok = ok && ExecuteLists(list, {}) && Present();
   }
   submit_ns_.store(t1 - t0, std::memory_order_relaxed);
@@ -757,6 +762,7 @@ bool D3D12Device::EndFrame(bool present, std::span<ID3D12CommandList* const> fir
   FrameEnd f;
   f.first.assign(first.begin(), first.end());
   f.generated = std::exchange(generated_frame_, nullptr);
+  f.generated_after = std::exchange(generated_after_, false);
   ID3D12Resource* const frame_image = std::exchange(frame_image_, nullptr);
   f.image = frame_image ? frame_image : held() ? held_image_.Get() : nullptr;
   // The frame's presents: the back buffer it drew into; or the image it drew into, copied into a

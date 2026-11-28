@@ -376,13 +376,27 @@ std::vector<Option> MakeOptions() {
                remake,
                "Native AA keeps the game's resolution and only anti-aliases; the others render "
                "smaller (faster) and rebuild the picture."});
-  o.push_back({"Upscaler", "frame_generation", "Frame generation (FSR)", on_off, false,
-               [] { return Flag("rexnative_frame_generation"); },
-               [](const std::string& v) { return Bool("rexnative_frame_generation", v); },
+  o.push_back({"Upscaler", "frame_generation", "Frame generation",
+               {{"Off", "false"}, {"AMD FSR", "true"}, {"Reprojection (experimental)", "reproj"}},
+               false,
+               [] {
+                 if (Flag("rexnative_frame_generation") != "true") return std::string("false");
+                 return std::string(Flag("rexnative_frame_generation_extrapolate") == "true"
+                                        ? "reproj"
+                                        : "true");
+               },
+               [](const std::string& v) {
+                 return Assignments{{"rexnative_frame_generation", v == "false" ? "false" : "true"},
+                                    {"rexnative_frame_generation_extrapolate",
+                                     v == "reproj" ? "true" : "false"}};
+               },
                nullptr,
-               "AMD FSR frame generation: a generated frame before each of the game's, for twice "
-               "the frames shown (the game at half the screen's rate: 30 for 60 on the Steam "
-               "Deck). Needs the upscaler; best from 30 fps up. Takes effect at once."});
+               "A frame between each two of the game's, for twice the frames shown (the game at "
+               "half the screen's rate: 30 for 60 on the Steam Deck). Needs the upscaler; best "
+               "from 30 fps up. AMD FSR: generated between the last two frames, so each frame is "
+               "shown a little later. Reprojection (experimental): the last frame moved on along "
+               "its motion, so nothing waits; what it uncovers is filled from around it. Takes "
+               "effect at once."});
   o.push_back({"DLSS 5", "dlss5", "DLSS 5 neural rendering", on_off, false,
                [] { return Flag("rexnative_dlss5"); },
                [](const std::string& v) { return Bool("rexnative_dlss5", v); }, nullptr,
