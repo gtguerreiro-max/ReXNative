@@ -995,6 +995,15 @@ slope on either side of its own depth; those draws (testing depth without writin
 slope's worth of depth bias toward passing (draw.cpp), so that a surface is not lost on part
 of its slopes.
 
+The same layers left Asura's hair with unlit dots that shimmered (2026-11-28, upscaler on): the
+hair is alpha-killed, and the layers' strands, drawn without the scene's jitter and at mips one
+level blurrier (the scene's draws take AMD's LOD bias), missed the pixels whose depth the scene's
+strands left and failed there. With `--rexnative_upscaler_redraws` (on in this game's settings,
+off by default: it moves other games' particles after the resolve with the jitter) the draws
+after the upscaled resolve that test the scene's depth without writing it take the scene's
+jitter and one level less of LOD (AMD's bias at the render size is that at the output's size):
+the dots are gone (draw.cpp PostSceneRedraw).
+
 Both copies were for a 1x full-size target alone. Marble Blast Ultra draws its scene in 2x MSAA
 (two predicated tiles side by side), then the marble, its ring and the HUD over it after the
 upscaled resolve: with the upscaler on (the Steam Deck's settings), the full-size MSAA target

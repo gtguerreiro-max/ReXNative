@@ -176,6 +176,7 @@ REXCVAR_DEFINE_BOOL(rexnative_memexport_readback_async, false, "ReXNative",
                     "with the GPU to new places every frame, so it would wait anyway)");
 REXCVAR_DECLARE(std::string, rexnative_capture_dir);
 REXCVAR_DECLARE(bool, rexnative_upscaler_depth_test);
+REXCVAR_DECLARE(bool, rexnative_upscaler_redraws);
 
 // The plugin's float24 depth conversion pixel shaders (rexnative.depth_float24), compiled bytecode.
 using BYTE = unsigned char;
@@ -4811,6 +4812,20 @@ std::array<float, 4> ColorClamp(xenos::ColorRenderTargetFormat format) {
 
 }  // namespace
 
+// With --rexnative_upscaler_redraws: a draw into the scene's surface after its upscaled resolve
+// (Upscaler::EnterPostScene) that tests the scene's depth without writing it, a redraw of the
+// scene's geometry. Asura's Wrath lights its characters in such layers, additive, testing
+// "greater or equal"; its hair is alpha-killed. Drawn without the scene's jitter and at other
+// mips, the layers' strands missed the pixels whose depth the scene's strands left, failed
+// there, and the hair kept unlit dots that moved with the jitter (shimmering).
+static const Upscaler* PostSceneRedraw(const Upscaler* up, uint32_t rb_surface_info,
+                                       bool z_enable, bool z_write) {
+  return up && REXCVAR_GET(rexnative_upscaler_redraws) && up->upscaled_this_frame() &&
+                 up->post_scene() && Upscaler::IsScene(rb_surface_info) && z_enable && !z_write
+             ? up
+             : nullptr;
+}
+
 void DrawRenderer::Impl::FillSystemConstants(const DrawState& s, const RegisterFile& regs,
                                              xenos::PrimitiveType prim, bool polygonal,
                                              xenos::Endian index_endian, const ViewportInfo& vp,
@@ -4892,6 +4907,15 @@ void DrawRenderer::Impl::FillSystemConstants(const DrawState& s, const RegisterF
     const float h = float(std::max(vp.xy_extent[1], 1u)) * targets.scale.factor(1);
     sys.ndc_offset[0] += 2.0f * scene_upscaler->jitter_x() / w;
     sys.ndc_offset[1] -= 2.0f * scene_upscaler->jitter_y() / h;
+  } else if (const Upscaler* redraw = PostSceneRedraw(r.upscaler(), surface_info.value,
+                                                      key.depth_enable, key.depth_write);
+             redraw && !(debug_mask & kDebugNoJitter)) {
+    // The same shift in clip space as the scene's draws took at the render size.
+    const RenderScale render = redraw->scale();
+    const float w = float(std::max(vp.xy_extent[0], 1u)) * render.factor(0);
+    const float h = float(std::max(vp.xy_extent[1], 1u)) * render.factor(1);
+    sys.ndc_offset[0] += 2.0f * redraw->jitter_x() / w;
+    sys.ndc_offset[1] -= 2.0f * redraw->jitter_y() / h;
   }
   if (prim == xenos::PrimitiveType::kPointList) {
     auto minmax = regs.Get<reg::PA_SU_POINT_MINMAX>();
@@ -5469,6 +5493,14 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
     FinishMemexportInFlight(true);
     FlushMemexport(kFlushTextures);
   }
+  // A redraw of the scene's geometry after the upscaled resolve (PostSceneRedraw) samples its
+  // textures at the mips the scene's draws sampled, so that an alpha kill leaves the same
+  // pixels: AMD's bias at the render size, log2(render / output) - 1, is one level less at the
+  // output's size, whatever the render size.
+  uint32_t lod_bias = scene_upscaler ? scene_upscaler->mip_bias_quarters() : 0;
+  if (!scene_upscaler && PostSceneRedraw(r.upscaler(), sdr.rb_surface_info,
+                                         depth_control.z_enable, depth_control.z_write_enable))
+    lod_bias = 4;
   uint32_t desc_vs[64], desc_ps[64];
   uint8_t signs[32] = {};
   const TextureBindContext bind = {s,
@@ -5478,7 +5510,7 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
                                    r.frame_fence(),
                                    prep ? prep->captured : TextureCache::kCapturedNow,
                                    signs,
-                                   scene_upscaler ? scene_upscaler->mip_bias_quarters() : 0};
+                                   lod_bias};
   const uint32_t n_desc_vs = BindTextures(bind, *vs, desc_vs);
   const uint32_t n_desc_ps = ps ? BindTextures(bind, *ps, desc_ps) : 1;
   if (!ps) desc_ps[0] = 0;

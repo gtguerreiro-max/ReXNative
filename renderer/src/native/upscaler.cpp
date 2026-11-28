@@ -70,6 +70,12 @@ REXCVAR_DEFINE_INT32(rexnative_upscaler_target_fps, 0, "ReXNative",
 REXCVAR_DEFINE_INT32(rexnative_upscaler_min_height, 360, "ReXNative",
                      "With --rexnative_upscaler_target_fps: the least height the scene renders "
                      "at (from a quarter of the render height up to it)");
+REXCVAR_DEFINE_BOOL(rexnative_upscaler_redraws, false, "ReXNative",
+                    "The draws after the upscaled resolve that test the scene's depth without "
+                    "writing it take the scene's sub-pixel jitter and its textures' mips: for a "
+                    "game that redraws the scene's geometry there, its alpha-killed edges then "
+                    "cover the pixels the scene's depth has (Asura's Wrath's lighting layers: "
+                    "unlit dots in its hero's hair)");
 REXCVAR_DEFINE_BOOL(rexnative_upscaler_depth_test, false, "ReXNative",
                     "The upscaler takes the frame's last pass of the scene whose draws test depth, "
                     "where by default it takes the last one whose draws write it: for a game that "
