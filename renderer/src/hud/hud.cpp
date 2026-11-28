@@ -1065,15 +1065,24 @@ void FeedPad(ImGuiIO& io, bool reset) {
   // Left or Right held, on the D-pad or the stick: the value steps again after 0.4 s and then
   // every 0.12 s, as a console's menus repeat (the press itself stepped above). The keyboard's
   // arrows repeat as the system repeats keys (Key).
+  // A direction already held when the menu opens (the stick that walked the player) is not a
+  // press and does not repeat either, until let go: its repeat stepped the first row, the
+  // Renderer, to Classic half a second after the menu opened (Halo, a snapshot on the wrong
+  // renderer).
   static int held = 0;
+  static bool from_open = false;
   static std::chrono::steady_clock::time_point next_step;
   const int dpad = (buttons & kPadLeft) ? -1 : (buttons & kPadRight) ? 1 : 0;
   const int now_held = dpad ? dpad : side;
   const auto now = std::chrono::steady_clock::now();
-  if (now_held != held) {
+  if (reset) {
     held = now_held;
+    from_open = now_held != 0;
+  } else if (now_held != held) {
+    held = now_held;
+    from_open = false;
     next_step = now + std::chrono::milliseconds(400);
-  } else if (held && !reset && now >= next_step) {
+  } else if (held && !from_open && now >= next_step) {
     g_step += held;
     next_step = now + std::chrono::milliseconds(120);
   }
