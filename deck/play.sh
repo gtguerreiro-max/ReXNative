@@ -253,5 +253,33 @@ cd "$here"
 # try.flags, if present: flags for one try (python -m rexnative deck --try), on one line.
 extra=()
 [[ -f $here/try.flags ]] && read -r -a extra < "$here/try.flags"
+# Hooks: programs in ${REXNATIVE_HOOKS:-~/.config/rexnative/hooks} run with the game's folder:
+# before-play before the game starts (at most REXNATIVE_HOOK_WAIT seconds, default 30), after-play
+# once it has ended, with its exit code, outside the game's processes (systemd-run: Steam sees the
+# game end at once). The ReXNative Manager keeps the saves in step between the Deck and the PC with
+# them: the newest saves before the game, the game's own to the PC after it. A try (try.flags) runs
+# none: what a test writes is not the player's.
+hooks=${REXNATIVE_HOOKS:-${XDG_CONFIG_HOME:-$HOME/.config}/rexnative/hooks}
+[[ -f $here/try.flags ]] && hooks=
+if [[ -n $hooks && -f $here/logs/hooks.log && $(stat -c %s "$here/logs/hooks.log" 2>/dev/null || echo 0) -gt 65536 ]]; then
+  tail -c 16384 "$here/logs/hooks.log" > "$here/logs/hooks.log.1" && mv -f "$here/logs/hooks.log.1" "$here/logs/hooks.log"
+fi
+if [[ -n $hooks && -x $hooks/before-play ]]; then
+  timeout "${REXNATIVE_HOOK_WAIT:-30}" "$hooks/before-play" "$here" >>"$here/logs/hooks.log" 2>&1 || true
+fi
 gpu_floor_start "$here/$name.toml"
-exec "$proton/proton" waitforexitandrun "$exe" "--log_file=$name" "${extra[@]}" "$@"
+if [[ -z $hooks || ! -x $hooks/after-play ]]; then
+  exec "$proton/proton" waitforexitandrun "$exe" "--log_file=$name" "${extra[@]}" "$@"
+fi
+# Steam ending the game (its Exit Game) sends TERM: the hook still runs once Proton has gone (a
+# handler, not an ignored signal, which Proton would inherit).
+trap 'stopped=1' TERM INT HUP
+stopped=0
+"$proton/proton" waitforexitandrun "$exe" "--log_file=$name" "${extra[@]}" "$@"
+rc=$?
+# Without a systemd user session (another distribution, a container): on its own, in the background.
+if ! systemd-run --user --quiet --collect --unit="rexnative-after-play-$$" \
+     "$hooks/after-play" "$here" "$rc" >/dev/null 2>&1; then
+  (setsid "$hooks/after-play" "$here" "$rc" >>"$here/logs/hooks.log" 2>&1 &)
+fi
+exit "$rc"
