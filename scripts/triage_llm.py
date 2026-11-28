@@ -80,7 +80,8 @@ PROFILES = {
     # still thinks), minimal, low, medium, high (default), xhigh, max, or 0.0-0.99.
     'inkling': {'sampling': 'temperature=1.0,top_p=1.0,top_k=0,min_p=0.0', 'effort': 'low',
                 'max_tokens': 8192},
-    # Ternary Bonsai 2.5 27B (PrismML, from Qwen3.8-27B): thinks by default; reasoning_effort
+    # Ternary Bonsai 2.5 27B (PrismML, from Qwen3.8-27B; best as its PTQ1_0-mtp file on PrismML's
+    # llama.cpp build with --spec-type draft-mtp, docs/DEBUGGING.md): thinks by default; reasoning_effort
     # medium or xhigh (default; low behaves as xhigh); thinking sampling below, min_p 0 given
     # explicitly (llama.cpp's default is 0.05); 16k tokens leave room for the thinking.
     'bonsai': {'sampling': 'temperature=1.0,top_p=0.95,top_k=20,min_p=0.0,presence_penalty=0.0',

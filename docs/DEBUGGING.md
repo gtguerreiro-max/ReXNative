@@ -368,6 +368,13 @@ and added the lead the narrow excerpt could not give: the pipeline cache's prewa
 pipeline is ready before its first draw. Inkling with `--wide` patched `Holds()` to hold every such
 frame. Both: no line-exact patches.
 
+PrismML's own way on an NVIDIA GPU is faster: its PTQ1_0 file with the MTP head (6.2 GB) on
+PrismML's llama.cpp build (prism-b12220, CUDA 13.3) with multi-token prediction (`--spec-type
+draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-draft-p-min 0.1`; 65 % of the drafts
+taken): 78 to 101 tokens a second, the same four right in 15 to 39 s, 64 s with `--wide`
+(15.6 GB of the GPU with 131072 tokens of context and a q8_0 KV cache). That is the setup to use;
+the answers still sometimes leave out a field (`--schema` holds them to the form).
+
 ## On the Steam Deck
 
 `python scripts\deck_drive.py <work>\<game> <label> "<at>:<item>,..." <end> [flags]` starts an
