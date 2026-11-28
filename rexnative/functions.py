@@ -496,6 +496,19 @@ _LIS_ANY = re.compile(r'^lis (r\d+),(-?\d+)$')
 _ADDI_ANY = re.compile(r'^addi (r\d+),(r\d+),(-?\d+)$')
 
 
+def _arg_copies(texts):
+    """r3 and the registers a function copies its first argument into (mr rX,r3) before any
+    other write to r3."""
+    regs = ['r3']
+    for t in texts:
+        m = re.match(r'mr (r\d+),r3$', t)
+        if m:
+            regs.append(m.group(1))
+        elif re.match(r'[a-z.]+ r3,', t) and not t.startswith(('cmp', 'st')):
+            break
+    return regs
+
+
 def xapi_fibers(generated):
     """The game's XAPI fiber functions, {name: address} for ReXGlue's [rexcrt] table (the
     SDK's host-fiber versions, kernel/crt/threading.cpp, replace them), or {} unless all five
@@ -506,9 +519,10 @@ def xapi_fibers(generated):
     stack). By shape, all reading the current thread (lwz rT,256(r13)) and its fiber (+356):
     ConvertThreadToFiber sets ERROR_ALREADY_FIBER (li r3,1280), ConvertFiberToThread
     ERROR_ALREADY_THREAD (li r3,1281), DeleteFiber compares the fiber with its argument (cmplw
-    ...,r3); SwitchToFiber's body starts lwz r4,256(r13); lwz r5,356(r4); mfcr; mflr (its
-    public entry may be a lone `b` to it); CreateFiber builds the address of the new fiber's
-    start-up code, the instructions right before that body."""
+    ...,r3, or with the register it copied r3 into first: Forza Motorsport 2's mr r31,r3 ...
+    cmplw cr6,r11,r31); SwitchToFiber's body starts lwz r4,256(r13); lwz r5,356(r4); mfcr;
+    mflr (its public entry may be a lone `b` to it); CreateFiber builds the address of the new
+    fiber's start-up code, the instructions right before that body."""
     tree = listing.load(generated)
     funcs = {f: [(a, t.strip()) for a, t in insns] for f, insns in tree.funcs.items() if insns}
     body = None
@@ -536,7 +550,9 @@ def xapi_fibers(generated):
             out['ConvertThreadToFiber'] = f
         elif fiber and 'li r3,1281' in texts:
             out['ConvertFiberToThread'] = f
-        elif fiber and any(re.match(r'cmplw cr\d,r\d+,r3$', t) for t in texts) and len(texts) < 64:
+        elif fiber and len(texts) < 64 and any(
+                re.match(r'cmplw cr\d,r\d+,(%s)$' % '|'.join(_arg_copies(texts)), t)
+                for t in texts):
             out['DeleteFiber'] = f
         # CreateFiber: lis rX,hi ... addi rY,rX,lo with the address just before the body.
         his = {}

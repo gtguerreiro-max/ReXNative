@@ -217,7 +217,10 @@ functions are found by shape (the current fiber at +356 of the thread, `ERROR_AL
 `ERROR_ALREADY_THREAD`, SwitchToFiber's register save, the start-up code CreateFiber points at)
 and replaced by the SDK's host-fiber versions (`[shim]` in `crt.toml`; `[rexcrt]` before v0.11): recompiled,
 SwitchToFiber's stack switch cannot work (Double Dragon Neon's Play wrote into another fiber's
-stack).
+stack). Forza Motorsport 2 uses them too; its DeleteFiber copies its argument (`mr r31,r3`)
+before comparing it with the current fiber, which the shape first missed: without all five none
+were replaced, and its streaming thread faulted after its first SwitchToFiber, past the top of a
+fiber's stack (a read of 0x704A0008).
 
 ## Title updates
 
