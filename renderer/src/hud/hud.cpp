@@ -892,7 +892,8 @@ using rexnative::OverlayFrame;
 using rexnative::OverlayVertex;
 
 constexpr uint16_t kPadUp = 0x0001, kPadDown = 0x0002, kPadLeft = 0x0004, kPadRight = 0x0008,
-                   kPadStart = 0x0010, kPadBack = 0x0020, kPadA = 0x1000, kPadB = 0x2000;
+                   kPadStart = 0x0010, kPadBack = 0x0020, kPadA = 0x1000, kPadB = 0x2000,
+                   kPadY = 0x8000;
 constexpr uint16_t kChord = kPadStart | kPadBack;
 // A lone Back or Start is held back from the game this long, in case it begins the chord.
 constexpr auto kChordWait = std::chrono::milliseconds(120);
@@ -1034,25 +1035,35 @@ void CreateContext() {
 // IsKeyPressed then saw nothing. UI thread.
 int g_step = 0;
 
-// The pads' buttons since the last frame as ImGui gamepad keys (Left and Right as g_step);
-// `reset`: the ones held now (the chord that opened the menu) are not presses.
+// Y (the Snapshot button) pressed since the last frame. Not an ImGui key: ImGui 1.92 takes the
+// gamepad's Y as ImGuiKey_NavGamepadInput, which activates the focused row as A does, so each
+// snapshot also stepped the first row, the Renderer, to Classic (Halo, 2026-11-28: two snapshots
+// of the Xenos plugin's frame instead of the native one the player saw). UI thread.
+bool g_snapshot_pressed = false;
+
+// The pads' buttons since the last frame as ImGui gamepad keys (Left and Right as g_step, Y as
+// g_snapshot_pressed); `reset`: the ones held now (the chord that opened the menu) are not presses.
 void FeedPad(ImGuiIO& io, bool reset) {
   static uint32_t fed = 0;
   static int stick = 0;  // the left stick's side past half its travel: -1, 0 or 1
   uint32_t buttons = 0;
   for (const auto& b : g_pad_buttons) buttons |= b.load(std::memory_order_relaxed);
-  if (reset) fed = buttons;
+  if (reset) {
+    fed = buttons;
+    g_snapshot_pressed = false;
+  }
   static const std::pair<uint32_t, ImGuiKey> kKeys[] = {
       {kPadUp, ImGuiKey_GamepadDpadUp},   {kPadDown, ImGuiKey_GamepadDpadDown},
       {kPadStart, ImGuiKey_GamepadStart}, {kPadBack, ImGuiKey_GamepadBack},
       {0x0100, ImGuiKey_GamepadL1},       {0x0200, ImGuiKey_GamepadR1},
       {kPadA, ImGuiKey_GamepadFaceDown},  {kPadB, ImGuiKey_GamepadFaceRight},
-      {0x4000, ImGuiKey_GamepadFaceLeft}, {0x8000, ImGuiKey_GamepadFaceUp}};
+      {0x4000, ImGuiKey_GamepadFaceLeft}};
   for (const auto& [bit, key] : kKeys)
     if ((buttons ^ fed) & bit) io.AddKeyEvent(key, (buttons & bit) != 0);
   const uint32_t pressed = buttons & ~fed;
   if (pressed & kPadLeft) --g_step;
   if (pressed & kPadRight) ++g_step;
+  if (pressed & kPadY) g_snapshot_pressed = true;
   fed = buttons;
   // The left stick as a D-pad, past XInput's dead zone (7849 of 32767).
   const auto travel = [](int32_t v) {
@@ -1358,8 +1369,10 @@ bool DrawMenu(ImGuiIO& io, bool appearing) {
   ImGui::End();
   // B or Escape closes (the rows open no popups for them to close first).
   if (Pressed({ImGuiKey_GamepadFaceRight, ImGuiKey_Escape})) open = false;
-  // Y: a debug snapshot of the game as it is (snapshot.h), taken once the menu is gone.
-  if (Pressed({ImGuiKey_GamepadFaceUp})) snap = true;
+  // Y: a debug snapshot of the game as it is (snapshot.h), taken once the menu is gone. FeedPad
+  // keeps Y from ImGui, which would also change the focused row with it.
+  if (g_snapshot_pressed) snap = true;
+  g_snapshot_pressed = false;
   if (snap) {
     rexnative::snapshot::Request("the settings menu");
     open = false;

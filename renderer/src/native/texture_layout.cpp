@@ -32,8 +32,14 @@ size_t TextureKey::Hash() const {
 bool TextureKeyFromFetch(const uint32_t fetch_dwords[6], TextureKey* key) {
   xenos::TextureFetch fetch;
   std::memcpy(&fetch, fetch_dwords, sizeof(fetch));
-  // ReXGlue rejects kInvalidTexture unless --gpu_allow_invalid_fetch_constants.
-  if (fetch.type != xenos::FetchConstantType::kTexture) return false;
+  // A texture fetch constant of type 0 (kInvalidTexture) is still read as a texture, as Xenia
+  // Canary does by default (gpu_allow_invalid_fetch_constants) and as the vertex fetches here
+  // are (draw.cpp, RequestVertices): Halo CEA's classic graphics bind their decals' second
+  // texture so (01020000 1021B052 ..., a 128x128 DXT1 at 1021B000), and a null texture drew
+  // them without it. The vertex types (1, 3) are not textures.
+  if (fetch.type != xenos::FetchConstantType::kTexture &&
+      fetch.type != xenos::FetchConstantType::kInvalidTexture)
+    return false;
   uint32_t w1, h1, d1, base_page, mip_page, mip_max_level;
   texture_util::GetSubresourcesFromFetchConstant(fetch, &w1, &h1, &d1, &base_page, &mip_page,
                                                  nullptr, &mip_max_level);

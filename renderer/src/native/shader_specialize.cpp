@@ -202,6 +202,7 @@ DxbcShader* BoolSpecializer::Create(DxbcShader& shader, const uint32_t* bools) {
   // ShaderCache::Load takes guest (big-endian) ucode, which its hash is of.
   for (uint32_t& d : ucode) d = rex::byte_swap(d);
   DxbcShader* s = cache_.Load(shader.GetType(), ucode.data(), uint32_t(ucode.size()));
+  if (!s) return &shader;  // not valid ucode once rewritten (ShaderCache::Load): stays generic
   // The draw's pipeline, color mask and host vertex shader type follow from what a shader
   // writes. An export only on a path the bools exclude would change them, so such a shader
   // stays generic.

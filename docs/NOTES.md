@@ -165,6 +165,19 @@ GenerateReactiveMask compares that copy with the finished scene (tone mapped, th
 0.9 where above). In Overlord II's first level FSR 3's debug view shows the snowflakes in the
 mask and nothing else. FSR only: DLSS needs no mask.
 
+Halo CEA's classic graphics (Back in game, 2026-11-28) draw in five passes of the scene's surface:
+the geometry with its lighting (93 draws writing depth, 237 testing it), three of about ten draws
+testing for equal, each closed by a resolve, then the base and detail maps over the same geometry,
+161 draws testing for equal and none writing. The first pass was the last one writing depth, so it
+was upscaled, and the base maps were drawn after it at the output's size without the jitter the
+depth was drawn with: an equal test passes almost nowhere then, and the floors and walls showed
+their lighting alone, white ("different brightness"). The one frame in eight whose jitter is nought
+came out right, which the frame journal showed as a dark frame every eight. A replay of the frames
+was right (its upscaler never learned the scene) and so was the Anniversary graphics' single pass.
+A draw testing for equal now counts as one writing depth: it redraws the scene's own geometry, and
+after the upscaled resolve it can only fail. The last pass is upscaled and the classic graphics
+match the Xenos plugin's.
+
 ## A scene drawn after a depth prepass
 
 With the upscaler on (the Steam Deck's default), FSR did nothing in Iron Brigade. It draws a depth

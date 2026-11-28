@@ -5014,7 +5014,9 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   DxbcShader* ps = prep ? prep->ps : LoadShader(ps_memo, ps_last, s.ps, xenos::ShaderType::kPixel);
   last_vs = vs;
   last_ps = ps;
-  if (!vs) {
+  // A pixel shader given but not loaded is ucode that is not a shader (ShaderCache::Load): the
+  // draw is skipped, not drawn without one (depth only).
+  if (!vs || (!ps && s.ps.ucode && s.ps.dwords)) {
     ++stats.failed;
     return;
   }
@@ -5076,6 +5078,12 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
     // A draw writing depth into two or more colour targets fills a G-buffer (Overlord II): the
     // lighting passes after it test depth without writing it, and they are the scene's colour,
     // so from then on depth-tested draws count as --rexnative_upscaler_depth_test makes them.
+    // A draw testing depth for equal redraws the scene's own geometry over its depth (a
+    // multipass renderer's later passes), and it counts as well: after the upscaled resolve it
+    // would be drawn without the jitter the depth was drawn with, and an equal test passes almost
+    // nowhere then. Halo CEA's classic graphics draw their surfaces' base maps in such a pass
+    // after a resolve: upscaled before it, the floors and walls showed their lighting alone,
+    // white, but for the one frame in eight whose jitter is nought.
     bool gbuffer = false;
     if (depth_control.z_enable && depth_control.z_write_enable && ps) {
       const uint32_t cm = GetNormalizedColorMask(regs, ps->GetWritesColorTargets());
@@ -5083,8 +5091,9 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
       for (uint32_t i = 0; i < 4; ++i) targets += ((cm >> (4 * i)) & 0xFu) != 0;
       gbuffer = targets >= 2;
     }
+    const bool redraws = depth_control.zfunc == xenos::CompareFunction::kEqual;
     up->NoteSceneDraw(depth_control.z_enable &&
-                          (depth_control.z_write_enable ||
+                          (depth_control.z_write_enable || redraws ||
                            REXCVAR_GET(rexnative_upscaler_depth_test) || up->deferred()),
                       gbuffer);
     // Which way up the scene is drawn, from its geometry's viewport (screen-space vertices,

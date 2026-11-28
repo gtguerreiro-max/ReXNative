@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <string>
 
@@ -13,6 +14,8 @@
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+
+#include "log.h"
 
 REXCVAR_DEFINE_STRING(rexnative_shader_dump_dir, "", "ReXNative",
                       "Write every translation (DXBC) to <dir>/<ucode hash>_<modification>.<vs|ps>"
@@ -72,7 +75,22 @@ DxbcShader* ShaderCache::Load(rex::graphics::xenos::ShaderType type, const uint3
   if (it != shaders_.end()) return it->second.get();
   auto t = std::chrono::steady_clock::now();
   auto shader = std::make_unique<DxbcShader>(type, hash, guest_ucode, dword_count);
-  shader->AnalyzeUcode(disasm_buffer_, std::string());
+  // Ucode that is not a shader (a pointer the game left to memory it reused) can make ReXGlue's
+  // disassembly throw: a vertex fetch of a format it has no name for formats a null string, and
+  // std::format throws on it. Uncaught, that aborted the game (Halo CEA, switching to the classic
+  // graphics, 2026-11-28). Such a shader is remembered as none: its draws are skipped.
+  try {
+    shader->AnalyzeUcode(disasm_buffer_, std::string());
+  } catch (const std::exception& e) {
+    stats_.analyze_us += Us(t);
+    ++stats_.failures;
+    REXNATIVE_LOG_FIRST(16, WARN,
+                        "ReXNative: {} shader {:016X} ({} dwords) is not valid ucode ({}): its "
+                        "draws are skipped",
+                        type == rex::graphics::xenos::ShaderType::kVertex ? "vertex" : "pixel",
+                        hash, dword_count, e.what());
+    return shaders_.emplace(hash, nullptr).first->second.get();
+  }
   stats_.analyze_us += Us(t);
   if (!REXCVAR_GET(rexnative_shader_dump_dir).empty()) {
     char name[40];
@@ -96,7 +114,13 @@ DxbcShader::Translation* ShaderCache::Translate(DxbcShader& shader, uint64_t mod
   DxbcShader::Translation* translation = shader.GetOrCreateTranslation(modification, &is_new);
   if (is_new) {
     auto t = std::chrono::steady_clock::now();
-    translator_.TranslateAnalyzedShader(*translation);
+    // As AnalyzeUcode in Load: a throw from ReXGlue's translator leaves the translation invalid.
+    try {
+      translator_.TranslateAnalyzedShader(*translation);
+    } catch (const std::exception& e) {
+      REXNATIVE_LOG_FIRST(16, WARN, "ReXNative: shader {:016X} modification {:016X}: {}",
+                          shader.GetUcodeDataHash(), modification, e.what());
+    }
     double us = Us(t);
     stats_.translate_us += us;
     stats_.max_translate_us = std::max(stats_.max_translate_us, us);
