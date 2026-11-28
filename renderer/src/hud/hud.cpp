@@ -386,8 +386,22 @@ std::vector<Option> MakeOptions() {
   o.push_back({"DLSS 5", "dlss5", "DLSS 5 neural rendering", on_off, false,
                [] { return Flag("rexnative_dlss5"); },
                [](const std::string& v) { return Bool("rexnative_dlss5", v); }, nullptr,
-               "NVIDIA DLSS 5 on the scene, with the upscaler on: an RTX GPU, its driver and "
+               "NVIDIA DLSS 5 neural rendering, with the upscaler on: an RTX GPU, its driver and "
                "nvngx_dlssnr.dll (beside the executable or in the common folder).",
+               NvidiaGpu});
+  o.push_back({"DLSS 5", "dlss5_stage", "DLSS 5 on",
+               {{"Automatic", "auto"}, {"Finished image", "front"}, {"Scene (HDR)", "scene"}},
+               false,
+               [] {
+                 const std::string v = Flag("rexnative_dlss5_stage");
+                 return v == "front" || v == "scene" ? v : std::string("auto");
+               },
+               [](const std::string& v) { return Assignments{{"rexnative_dlss5_stage", v, true}}; },
+               nullptr,
+               "Finished image: the picture as you see it, before the HUD, as the ReShade "
+               "add-ons run DLSS 5. Scene: the HDR scene before the game's colour grading, which "
+               "then reworks DLSS 5's light. Automatic: the finished image where the game has "
+               "one before its HUD.",
                NvidiaGpu});
   // The looks (native/dlss5_looks.h): one set of DLSS 5's settings per kind of game, the game's
   // own pick by default (python -m rexnative project); live.
@@ -408,7 +422,7 @@ std::vector<Option> MakeOptions() {
                "kept. Cel-shaded / 2D: gentle, flat colours kept. Strong: the most change.",
                NvidiaGpu});
   o.push_back({"DLSS 5", "dlss5_intensity", "DLSS 5 intensity",
-               {{"Low", "0.5"}, {"Medium", "0.75"}, {"Full", "1"}, {"Strong", "1.25"}}, false,
+               {{"Low", "0.5"}, {"Medium", "0.75"}, {"Full", "1"}}, false,
                [] {
                  return Nearest(Find("dlss5_intensity"),
                                 std::atof(Flag("rexnative_dlss5_intensity").c_str()));
@@ -417,6 +431,18 @@ std::vector<Option> MakeOptions() {
                  return Assignments{{"rexnative_dlss5_intensity", v}};
                },
                nullptr, "How strongly DLSS 5 changes the picture, on top of the look's own.",
+               NvidiaGpu});
+  o.push_back({"DLSS 5", "dlss5_strength", "DLSS 5 strength",
+               {{"Gentle", "0.75"}, {"Normal", "1"}, {"Strong", "1.5"}, {"Strongest", "2"}},
+               false,
+               [] {
+                 return Nearest(Find("dlss5_strength"),
+                                std::atof(Flag("rexnative_dlss5_strength").c_str()));
+               },
+               [](const std::string& v) { return Assignments{{"rexnative_dlss5_strength", v}}; },
+               nullptr,
+               "How far the picture goes toward DLSS 5's: Strong and Strongest take its change "
+               "further than the model itself goes (its intensity stops at Full).",
                NvidiaGpu});
   o.push_back({"DLSS 5", "dlss5_reuse", "DLSS 5 speed",
                {{"Every frame", "0"}, {"Every 2nd frame", "1"}, {"Every 3rd frame", "2"}}, false,

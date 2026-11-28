@@ -52,14 +52,19 @@
 
 #include "command_stream.h"
 #include "log.h"
+#include "present_debug.h"
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <memory>
+#include <string>
+#include <vector>
 
 REXCVAR_DECLARE(bool, rexnative_dlss5_paused);
 REXCVAR_DECLARE(bool, rexnative_dlss5_menus);
@@ -67,11 +72,14 @@ REXCVAR_DECLARE(bool, rexnative_dlss5_compare);
 REXCVAR_DECLARE(int32_t, rexnative_dlss5_split);
 REXCVAR_DECLARE(double, rexnative_dlss5_max_ratio);
 REXCVAR_DECLARE(double, rexnative_dlss5_scale);
+REXCVAR_DECLARE(std::string, rexnative_capture_dir);
 
-REXCVAR_DEFINE_STRING(rexnative_dlss5_stage, "scene", "ReXNative",
-                      "Where DLSS 5 runs: scene (the HDR scene right after DLAA, before the game's "
-                      "exposure, bloom, motion blur and tone mapping, as the community's "
-                      "OptiScaler forks run it) or front (the finished image before the HUD)");
+REXCVAR_DEFINE_STRING(rexnative_dlss5_stage, "auto", "ReXNative",
+                      "Where DLSS 5 runs: front (the finished image before the HUD, as the "
+                      "community's ReShade add-ons run it on the presented frame), scene (the HDR "
+                      "scene right after DLAA, before the game's exposure, bloom, motion blur and "
+                      "tone mapping, as the OptiScaler forks run it), or auto (front where the "
+                      "game composites its finished image before its HUD, scene elsewhere)");
 REXCVAR_DEFINE_DOUBLE(rexnative_dlss5_white, 0.0, "ReXNative",
                       "DLSS 5 at the scene: the scene's white point for its SDR encode (0: metered "
                       "from the scene, the Skynizz fork's automatic white point)");
@@ -118,6 +126,16 @@ REXCVAR_DEFINE_BOOL(rexnative_dlss5_mv_check, false, "ReXNative",
 REXCVAR_DEFINE_DOUBLE(rexnative_dlss5_mv_still, 0.008, "ReXNative",
                       "DLSS 5's motion check: the mean change (0-1, in the model's sRGB input) "
                       "under which a texel's neighbourhood counts as unchanged (0.008: 2 of 255)");
+REXCVAR_DEFINE_INT32(rexnative_dlss5_dump, 0, "ReXNative",
+                     "DLSS 5 at the scene, diagnostic: on the N-th frame it runs, the model's input "
+                     "and output (sRGB, its working size) and their difference x4 around grey, as "
+                     "dlss5-<N>-input/output/change.png in --rexnative_capture_dir, and how much "
+                     "the model changed in the log (0: off)");
+REXCVAR_DEFINE_STRING(rexnative_dlss5_orientation, "auto", "ReXNative",
+                      "DLSS 5: which way up the game draws its scene, which the model is given "
+                      "upright: auto (from the scene's depth, the ground near at the bottom; a "
+                      "mirror from its viewport), upright, mirrored, upside_down, turned (180 "
+                      "degrees)");
 REXCVAR_DEFINE_STRING(rexnative_dlss5_colour_space, "rgb", "ReXNative",
                       "DLSS 5 at the scene: where a colour strength between 0 and 1 mixes the "
                       "game's colour and the model's: rgb (in linear light, which greys the hues "
@@ -162,7 +180,10 @@ cbuffer Constants : register(b0) {
                       // 64: chain the motion through t1 (the frame before did not infer),
                       // 128: no model this frame, the history carried (--rexnative_dlss5_reuse),
                       // 256: the colour mixed in Oklab, 512: the last frame's proxy in t1,
-                      // 1024: a carried change tested against the last frame's proxy in t1
+                      // 1024: a carried change tested against the last frame's proxy in t1,
+                      // 2048 / 4096: the scene drawn mirrored / upside down (the model's
+                      // textures upright, the scene's as the game drew it),
+                      // 8192: reversed depth (near 1, far 0)
   uint2 work;         // the model's working size (proxy, model, depth and motion)
   uint2 render;       // the scene's depth and motion size
   float tau_up;       // the meter's time constants (seconds) and dead band (stops)
@@ -185,6 +206,14 @@ float3 SrgbToLin(float3 c) {
   return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
 }
 float White() { return white_fixed > 0.0 ? white_fixed : asfloat(expo.Load(16)); }
+// A position in the model's textures (upright) to the scene's and back (the same flip), and a
+// motion vector's signs.
+float2 Orient(float2 uv) {
+  return float2((flags & 2048u) != 0u ? 1.0 - uv.x : uv.x, (flags & 4096u) != 0u ? 1.0 - uv.y : uv.y);
+}
+float2 MotionSigns() {
+  return float2((flags & 2048u) != 0u ? -1.0 : 1.0, (flags & 4096u) != 0u ? -1.0 : 1.0);
+}
 // n over W: the forks' soft knee on the luminance above 0.75, then the peak channel to 1.
 float3 Knee(float3 n) {
   float L = Luma(n);
@@ -319,21 +348,56 @@ void exposure_main() {
     expo.Store(4, 1);
   }
   expo.Store(16, asuint(set || cnt > 0 ? exp2(cur) : 1.0));
+  // The depth bands' sums (encode_main) start over each frame.
+  expo.Store4(32, uint4(0, 0, 0, 0));
 }
 
 // The model's input at its working size: the scene (bilinear in linear light: 2x2 texels a texel
 // at a scale of 1/2) over W, the soft knee, sRGB, alpha 1.
+// Also how near the scene is in its top and bottom 30 % as the game drew them (one group in
+// four, into the exposure buffer at 32: the top's sum x16 and count, the bottom's), for
+// NeuralPass::NoteDepthBands: the ground near the camera is at the bottom of an upright picture.
+groupshared float gs_near[64];
+groupshared uint gs_band[64];
 [numthreads(8, 8, 1)]
-void encode_main(uint2 p : SV_DispatchThreadID) {
-  if (any(p >= work)) return;
-  float2 uv = (float2(p) + 0.5) / float2(work);
-  float3 n = max(scene.SampleLevel(lin, uv, 0).rgb, 0.0) / White();
-  dst[p] = float4(LinToSrgb(Knee(n)), 1.0);
-  // The model's guides at its own size: the depth and motion texel under the texel's centre
-  // (point samples: no depth or motion blended across edges).
-  int2 rp = int2(min(uv * float2(render), float2(render) - 1.0));
-  depth_out[p] = depth_in.Load(int3(rp, 0));
-  motion_out[p] = motion_in.Load(int3(rp, 0));
+void encode_main(uint2 p : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+  float near = 0.0;
+  uint band = 0u;
+  if (all(p < work)) {
+    // The scene's position under this upright texel.
+    float2 uv = Orient((float2(p) + 0.5) / float2(work));
+    float3 n = max(scene.SampleLevel(lin, uv, 0).rgb, 0.0) / White();
+    dst[p] = float4(LinToSrgb(Knee(n)), 1.0);
+    // The model's guides at its own size: the depth and motion texel under the texel's centre
+    // (point samples: no depth or motion blended across edges), the motion turned upright too.
+    int2 rp = int2(min(uv * float2(render), float2(render) - 1.0));
+    float z = depth_in.Load(int3(rp, 0));
+    depth_out[p] = z;
+    motion_out[p] = motion_in.Load(int3(rp, 0)) * MotionSigns();
+    near = saturate((flags & 8192u) != 0u ? z : 1.0 - z);
+    float row = (float(rp.y) + 0.5) / float(render.y);
+    band = row < 0.3 ? 1u : row >= 0.7 ? 2u : 0u;
+  }
+  gs_near[gi] = near;
+  gs_band[gi] = band;
+  GroupMemoryBarrierWithGroupSync();
+  if (gi == 0u && ((gid.x + gid.y) & 3u) == 0u) {
+    float s1 = 0.0, s2 = 0.0;
+    uint n1 = 0u, n2 = 0u;
+    for (uint i = 0u; i < 64u; ++i) {
+      if (gs_band[i] == 1u) { s1 += gs_near[i]; ++n1; }
+      else if (gs_band[i] == 2u) { s2 += gs_near[i]; ++n2; }
+    }
+    uint ignored;
+    if (n1 > 0u) {
+      expo.InterlockedAdd(32, uint(round(s1 * 16.0)), ignored);
+      expo.InterlockedAdd(36, n1, ignored);
+    }
+    if (n2 > 0u) {
+      expo.InterlockedAdd(40, uint(round(s2 * 16.0)), ignored);
+      expo.InterlockedAdd(44, n2, ignored);
+    }
+  }
 }
 
 // With --rexnative_dlss5_mv_check: this frame's motion (t4, working size) against the picture
@@ -487,8 +551,8 @@ void compose_main(uint2 p : SV_DispatchThreadID) {
   float3 o = max(c.rgb, 0.0) / W;
   float2 uv = (float2(q) + 0.5) / float2(size);
   float3 pr = Knee(o);
-  // t1: the stabilised change (stabilize_main) at the working size.
-  float3 delta = model.SampleLevel(lin, uv, 0).rgb;
+  // t1: the stabilised change (stabilize_main) at the working size, upright.
+  float3 delta = model.SampleLevel(lin, Orient(uv), 0).rgb;
   float3 m = SrgbToLin(LinToSrgb(pr) + delta);
   if ((flags & 12u) != 0u) {
     // Diagnostics: the model's output or its input as they are, back in the scene's light.
@@ -554,7 +618,10 @@ static_assert(sizeof(SceneConstants) == 80);
 
 }  // namespace
 
-bool NeuralPass::SceneStage() { return REXCVAR_GET(rexnative_dlss5_stage) != "front"; }
+NeuralPass::Stage NeuralPass::StageSetting() {
+  const std::string s = REXCVAR_GET(rexnative_dlss5_stage);
+  return s == "scene" ? Stage::kScene : s == "front" ? Stage::kFront : Stage::kAuto;
+}
 
 bool NeuralPass::CreateScenePasses() {
   if (scene_compose_pso_) return true;
@@ -803,10 +870,298 @@ void NeuralPass::SceneDispatch(CommandStream* list, uint64_t frame, uint32_t tab
   list->Dispatch(groups_x, groups_y, 1);
 }
 
-bool NeuralPass::SceneWanted(const Dlss& dlss) {
-  if (!Requested() || !SceneStage() || !dlss.neural_available() ||
-      REXCVAR_GET(rexnative_dlss5_paused))
+namespace {
+
+float HalfToFloat(uint16_t h) {
+  const uint32_t sign = uint32_t(h & 0x8000) << 16, exp = (h >> 10) & 0x1F, man = h & 0x3FF;
+  if (exp == 0) {  // zero or subnormal
+    const float f = std::ldexp(float(man), -24);
+    return (h & 0x8000) ? -f : f;
+  }
+  const uint32_t bits = exp == 31 ? sign | 0x7F800000 | (man << 13)
+                                  : sign | ((exp + 112) << 23) | (man << 13);
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+}  // namespace
+
+void NeuralPass::DumpRecord(CommandStream* list, uint64_t frame, ID3D12Resource* input,
+                            D3D12_RESOURCE_STATES* input_state, ID3D12Resource* output,
+                            D3D12_RESOURCE_STATES* output_state) {
+  const D3D12_RESOURCE_DESC desc = input->GetDesc();
+  UINT64 bytes = 0;
+  device_->GetCopyableFootprints(&desc, 0, 1, 0, &dump_fp_, nullptr, nullptr, &bytes);
+  D3D12_HEAP_PROPERTIES rp = {};
+  rp.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC rd = {};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+  rd.SampleDesc.Count = 1;
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  for (int i = 0; i < 3; ++i) {
+    rd.Width = i < 2 ? bytes : kExposureBytes;
+    if (Failed(device_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&dump_[i])),
+               "DLSS 5 dump readback"))
+      return;
+  }
+  ID3D12Resource* src[2] = {input, output};
+  D3D12_RESOURCE_STATES* state[2] = {input_state, output_state};
+  for (int i = 0; i < 2; ++i) {
+    const D3D12_RESOURCE_STATES before = *state[i];
+    D3D12_RESOURCE_BARRIER b = TransitionBarrier(src[i], before, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION d = {}, s = {};
+    d.pResource = dump_[i].Get();
+    d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    d.PlacedFootprint = dump_fp_;
+    s.pResource = src[i];
+    s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+    b = TransitionBarrier(src[i], D3D12_RESOURCE_STATE_COPY_SOURCE, before);
+    list->ResourceBarrier(1, &b);
+  }
+  D3D12_RESOURCE_BARRIER b =
+      TransitionBarrier(scene_exposure_.Get(), kUav, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  list->ResourceBarrier(1, &b);
+  list->CopyBufferRegion(dump_[2].Get(), 0, scene_exposure_.Get(), 0, 32);
+  b = TransitionBarrier(scene_exposure_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kUav);
+  list->ResourceBarrier(1, &b);
+  dump_frame_ = frame;
+}
+
+void NeuralPass::DumpWrite() {
+  const uint32_t w = dump_fp_.Footprint.Width, h = dump_fp_.Footprint.Height;
+  const uint32_t pitch = dump_fp_.Footprint.RowPitch;
+  void* p[3] = {};
+  for (int i = 0; i < 3; ++i)
+    if (!dump_[i] || FAILED(dump_[i]->Map(0, nullptr, &p[i]))) return;
+  std::vector<uint8_t> rgb[3];
+  for (auto& v : rgb) v.resize(size_t(w) * h * 3);
+  double sum_in = 0, sum_out = 0, sum_abs = 0, sum_signed = 0;
+  uint64_t moved = 0;
+  for (uint32_t y = 0; y < h; ++y) {
+    const auto* a = reinterpret_cast<const uint16_t*>(static_cast<uint8_t*>(p[0]) + size_t(y) * pitch);
+    const auto* m = reinterpret_cast<const uint16_t*>(static_cast<uint8_t*>(p[1]) + size_t(y) * pitch);
+    for (uint32_t x = 0; x < w; ++x) {
+      float dmax = 0.0f;
+      for (int c = 0; c < 3; ++c) {
+        const float vi = std::clamp(HalfToFloat(a[x * 4 + c]), 0.0f, 1.0f);
+        const float vo = std::clamp(HalfToFloat(m[x * 4 + c]), 0.0f, 1.0f);
+        const size_t o = (size_t(y) * w + x) * 3 + c;
+        rgb[0][o] = uint8_t(std::lround(vi * 255.0f));
+        rgb[1][o] = uint8_t(std::lround(vo * 255.0f));
+        rgb[2][o] = uint8_t(std::lround(std::clamp(0.5f + (vo - vi) * 4.0f, 0.0f, 1.0f) * 255.0f));
+        sum_in += vi;
+        sum_out += vo;
+        sum_abs += std::abs(vo - vi);
+        sum_signed += vo - vi;
+        dmax = std::max(dmax, std::abs(vo - vi));
+      }
+      if (dmax * 255.0f > 8.0f) ++moved;
+    }
+  }
+  const float* expo = static_cast<const float*>(p[2]);
+  const double n = double(w) * h * 3;
+  const int32_t index = REXCVAR_GET(rexnative_dlss5_dump);
+  REXLOG_INFO("ReXNative DLSS 5 dump {} (frame {}, {}x{}): input mean {:.1f}, output mean {:.1f}, "
+              "mean |change| {:.2f}, mean change {:+.2f} (of 255), {:.1f} % of texels moved more "
+              "than 8; white point {:.4f}; {} history resets in {} frames",
+              index, dump_frame_, w, h, sum_in / n * 255.0, sum_out / n * 255.0,
+              sum_abs / n * 255.0, sum_signed / n * 255.0, 100.0 * double(moved) / (double(w) * h),
+              expo[4], scene_total_resets_, scene_runs_);
+  if (const std::string dir = REXCVAR_GET(rexnative_capture_dir); !dir.empty()) {
+    const char* names[3] = {"input", "output", "change"};
+    for (int i = 0; i < 3; ++i) {
+      const std::filesystem::path path = std::filesystem::path(dir) /
+                                         ("dlss5-" + std::to_string(index) + "-" + names[i] + ".png");
+      present_debug::WritePng(path.wstring().c_str(), rgb[i], w, h);
+    }
+  }
+  for (auto& d : dump_) {
+    d->Unmap(0, nullptr);
+    d.Reset();
+  }
+  dump_frame_ = UINT64_MAX;
+}
+
+void NeuralPass::ReadScene(CommandStream* list, uint64_t frame) {
+  if (scene_readback_frame_ != UINT64_MAX && frame < scene_readback_frame_ + 30) return;
+  if (!scene_readback_) {
+    D3D12_HEAP_PROPERTIES rp = {};
+    rp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = kExposureBytes;
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* p = nullptr;
+    if (Failed(device_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&scene_readback_)),
+               "DLSS 5 exposure readback") ||
+        FAILED(scene_readback_->Map(0, nullptr, &p)))
+      return;
+    scene_readback_data_ = static_cast<const float*>(p);
+  } else if (scene_readback_data_ && scene_readback_frame_ != UINT64_MAX) {
+    // The copy made 30 frames ago, long done on the GPU.
+    const auto* u = reinterpret_cast<const uint32_t*>(scene_readback_data_);
+    NoteDepthBands(u[8], u[9], u[10], u[11]);
+    if (REXCVAR_GET(rexnative_dlss5_log_white) && StageSetting() != Stage::kFront) {
+      REXLOG_INFO("ReXNative DLSS 5 (scene): white point {:.4f} (log2 {:.2f}) at frame {}, {} "
+                  "history resets since the last line", scene_readback_data_[4],
+                  scene_readback_data_[0], scene_readback_frame_, scene_resets_);
+      scene_resets_ = 0;
+    }
+  }
+  D3D12_RESOURCE_BARRIER b =
+      TransitionBarrier(scene_exposure_.Get(), kUav, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  list->ResourceBarrier(1, &b);
+  list->CopyBufferRegion(scene_readback_.Get(), 0, scene_exposure_.Get(), 0, 48);
+  b = TransitionBarrier(scene_exposure_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kUav);
+  list->ResourceBarrier(1, &b);
+  scene_readback_frame_ = frame;
+}
+
+void NeuralPass::NoteDepthBands(uint32_t top_sum, uint32_t top_count, uint32_t bottom_sum,
+                                uint32_t bottom_count) {
+  if (top_count < 256 || bottom_count < 256) return;
+  // How near each band is on average (0 the far plane): one at least twice as near as the
+  // other, and not both at the far plane (a sky, a flat 2D scene), is a reading.
+  const float top = float(top_sum) / 16.0f / float(top_count);
+  const float bottom = float(bottom_sum) / 16.0f / float(bottom_count);
+  int reading = top > 2.0f * bottom + 0.002f ? 1 : bottom > 2.0f * top + 0.002f ? 0 : -1;
+  if (reading < 0) return;
+  const int now = depth_flip_y_ >= 0 ? depth_flip_y_ : int(viewport_flip_y_);
+  if (reading == now) {
+    depth_flip_votes_ = 0;
+    if (depth_flip_y_ < 0) depth_flip_y_ = now;
+    return;
+  }
+  // Two readings in a row decide at first, three once it is known (a scene that looks down a
+  // cliff, a ceiling: one reading is no proof).
+  if (++depth_flip_votes_ < (depth_flip_y_ < 0 ? 2 : 3)) return;
+  depth_flip_votes_ = 0;
+  depth_flip_y_ = reading;
+  REXLOG_INFO("ReXNative DLSS 5: the scene's depth is nearest at the {} of the picture as drawn "
+              "(mean nearness {:.4f} at the top, {:.4f} at the bottom): {}",
+              reading ? "top" : "bottom", top, bottom,
+              reading ? "drawn upside down" : "drawn upright");
+}
+
+void NeuralPass::ResolveOrientation(bool viewport_x, bool viewport_y, bool* flip_x,
+                                    bool* flip_y) {
+  viewport_flip_y_ = viewport_y;
+  *flip_x = viewport_x;
+  *flip_y = depth_flip_y_ >= 0 ? depth_flip_y_ != 0 : viewport_y;
+  if (const std::string o = REXCVAR_GET(rexnative_dlss5_orientation); o != "auto") {
+    *flip_x = o == "mirrored" || o == "turned";
+    *flip_y = o == "upside_down" || o == "turned";
+  }
+  if (const int orientation = 1 + int(*flip_x) + 2 * int(*flip_y);
+      orientation != scene_orientation_logged_) {
+    scene_orientation_logged_ = orientation;
+    static constexpr const char* kWays[] = {"upright", "mirrored left to right", "upside down",
+                                            "turned 180 degrees"};
+    REXLOG_INFO("ReXNative DLSS 5: the scene is drawn {}{}", kWays[orientation - 1],
+                orientation == 1 ? "" : "; the model is given it upright");
+  }
+}
+
+bool NeuralPass::OrientGuides(CommandStream* list, uint64_t frame, const SceneInputs& in,
+                              uint32_t work_width, uint32_t work_height, bool flip_x,
+                              bool flip_y) {
+  if (!in.depth || !in.motion || !CreateScenePasses() ||
+      !CreateSceneTargets(frame, work_width, work_height, work_width, work_height, work_width,
+                          work_height))
     return false;
+  SceneConstants c = {};
+  c.size[0] = c.work[0] = work_width;
+  c.size[1] = c.work[1] = work_height;
+  c.render[0] = in.render_width;
+  c.render[1] = in.render_height;
+  c.white_fixed = 1.0f;
+  c.flags = (flip_x ? 2048u : 0u) | (flip_y ? 4096u : 0u) | (in.depth_inverted ? 8192u : 0u);
+  D3D12_RESOURCE_BARRIER bs[3];
+  uint32_t nb = 0;
+  if (scene_guides_state_ != kUav) {
+    bs[nb++] = TransitionBarrier(scene_depth_w_.Get(), scene_guides_state_, kUav);
+    bs[nb++] = TransitionBarrier(scene_motion_w_.Get(), scene_guides_state_, kUav);
+  }
+  if (scene_proxy_state_ != kUav)
+    bs[nb++] = TransitionBarrier(scene_proxy_.Get(), scene_proxy_state_, kUav);
+  if (nb) list->ResourceBarrier(nb, bs);
+  scene_guides_state_ = scene_proxy_state_ = kUav;
+  // The depth bands' sums cleared (the exposure pass, with no meter's sums: the white point as it
+  // was), then the encode with no scene (its proxy black, unused): the guides and the bands.
+  SceneDispatch(list, frame, kExposureTable, scene_exposure_pso_.Get(), SceneViews{}, 1, 1, &c);
+  D3D12_RESOURCE_BARRIER ub = {};
+  ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  ub.UAV.pResource = scene_exposure_.Get();
+  list->ResourceBarrier(1, &ub);
+  SceneViews encode;
+  encode.srv[3] = in.depth;
+  encode.srv_format[3] = in.depth_srv_format;
+  encode.srv[4] = in.motion;
+  encode.dst = scene_proxy_.Get();
+  encode.depth_out = scene_depth_w_.Get();
+  encode.motion_out = scene_motion_w_.Get();
+  SceneDispatch(list, frame, kEncodeTable, scene_encode_pso_.Get(), encode, (work_width + 7) / 8,
+                (work_height + 7) / 8, &c);
+  bs[0] = TransitionBarrier(scene_depth_w_.Get(), kUav, kRead);
+  bs[1] = TransitionBarrier(scene_motion_w_.Get(), kUav, kRead);
+  list->ResourceBarrier(2, bs);
+  scene_guides_state_ = kRead;
+  list->ResourceBarrier(1, &ub);
+  ReadScene(list, frame);
+  return true;
+}
+
+void NeuralPass::AfterUpscale(CommandStream* list, uint64_t frame, const Dlss& dlss,
+                              const SceneInputs& in, uint32_t output_width,
+                              uint32_t output_height) {
+  if (!Requested() || StageSetting() == Stage::kScene || front_unusable_ ||
+      !dlss.neural_available() || REXCVAR_GET(rexnative_dlss5_paused) || !Dlss5Wanted())
+    return;
+  // The size the front stage last ran at, or the output's at the working scale.
+  uint32_t w = width_, h = height_;
+  if (!w || !h) {
+    const double scale = CurrentDlss5Values().scale;
+    w = std::max(8u, uint32_t(std::lround(output_width * scale)));
+    h = std::max(8u, uint32_t(std::lround(output_height * scale)));
+  }
+  bool flip_x, flip_y;
+  ResolveOrientation(in.flip_x, in.flip_y, &flip_x, &flip_y);
+  if (!OrientGuides(list, frame, in, w, h, flip_x, flip_y)) return;
+  guides_frame_ = frame;
+  guides_width_ = w;
+  guides_height_ = h;
+  guides_flip_x_ = flip_x;
+  guides_flip_y_ = flip_y;
+}
+
+bool NeuralPass::SceneWanted(const Dlss& dlss, uint64_t frame) {
+  if (!Requested() || !dlss.neural_available() || REXCVAR_GET(rexnative_dlss5_paused))
+    return false;
+  const Stage stage = StageSetting();
+  if (stage == Stage::kFront || (stage == Stage::kAuto && FrontActive(frame))) {
+    if (scene_stage_logged_ != 2 && stage == Stage::kAuto) {
+      scene_stage_logged_ = 2;
+      REXLOG_INFO("ReXNative DLSS 5: on the finished image before the HUD (the game composites "
+                  "one)");
+    }
+    return false;
+  }
+  if (stage == Stage::kAuto && scene_stage_logged_ != 1) {
+    scene_stage_logged_ = 1;
+    REXLOG_INFO("ReXNative DLSS 5: on the scene ({})",
+                front_unusable_ ? "the finished image is in a format it does not take"
+                                : "no finished image before a HUD seen");
+  }
   const bool racing = Dlss5Wanted();
   if (racing != scene_racing_) {
     scene_racing_ = racing;
@@ -821,6 +1176,9 @@ bool NeuralPass::ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, R
       scene->resource_format != kSceneFormat || scene_done_frame_ == frame)
     return false;
   scene_done_frame_ = frame;
+  // A dump recorded kFramesInFlight + 2 frames ago is done on the GPU.
+  if (dump_frame_ != UINT64_MAX && dump_frame_ + D3D12Device::kFramesInFlight + 2 < frame)
+    DumpWrite();
   // Resources replaced kFramesInFlight + 2 frames ago are no longer in use.
   std::erase_if(retired_, [frame](const auto& r) {
     return r.first + D3D12Device::kFramesInFlight + 2 < frame;
@@ -852,7 +1210,13 @@ bool NeuralPass::ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, R
   const bool gap = scene_last_frame_ + 1 != frame;
   scene_last_frame_ = frame;
   if (gap || in.reset) ++scene_resets_;
-  const bool reset = in.reset || gap;
+  bool flip_x, flip_y;
+  ResolveOrientation(in.flip_x, in.flip_y, &flip_x, &flip_y);
+  // The model's picture turned the other way up: its histories start over.
+  const int orientation = int(flip_x) + 2 * int(flip_y);
+  const bool turned = orientation != scene_orientation_;
+  scene_orientation_ = orientation;
+  const bool reset = in.reset || gap || turned;
   // --rexnative_dlss5_reuse: the frames between two that run the model (not with the diagnostic
   // views or the full-size comparison, which show the model's own output).
   const uint32_t reuse = REXCVAR_GET(rexnative_dlss5_view) != 0 || split == 2
@@ -880,7 +1244,9 @@ bool NeuralPass::ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, R
   c.flags = (split == 1 ? 1u : 0u) | (gap ? 2u : 0u) |
             (REXCVAR_GET(rexnative_dlss5_view) == 1 ? 4u : 0u) |
             (REXCVAR_GET(rexnative_dlss5_view) == 2 ? 8u : 0u) | (split == 2 ? 16u : 0u) |
-            (REXCVAR_GET(rexnative_dlss5_colour_space) == "oklab" ? 256u : 0u);
+            (REXCVAR_GET(rexnative_dlss5_colour_space) == "oklab" ? 256u : 0u) |
+            0u;
+  c.flags |= (flip_x ? 2048u : 0u) | (flip_y ? 4096u : 0u) | (in.depth_inverted ? 8192u : 0u);
   c.work[0] = work_width;
   c.work[1] = work_height;
   c.render[0] = in.render_width;
@@ -932,9 +1298,10 @@ bool NeuralPass::ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, R
     SceneDispatch(list, frame, kMeterTable, scene_meter_pso_.Get(), meter, (width + 63) / 64,
                   (height + 63) / 64, &c);
     uav_barrier(scene_exposure_.Get());
-    SceneDispatch(list, frame, kExposureTable, scene_exposure_pso_.Get(), SceneViews{}, 1, 1, &c);
-    uav_barrier(scene_exposure_.Get());
   }
+  // The white point (with no meter's sums, as it was), and the depth bands' sums cleared.
+  SceneDispatch(list, frame, kExposureTable, scene_exposure_pso_.Get(), SceneViews{}, 1, 1, &c);
+  uav_barrier(scene_exposure_.Get());
   if (scene_guides_state_ != kUav) {
     bs[nb++] = TransitionBarrier(scene_depth_w_.Get(), scene_guides_state_, kUav);
     bs[nb++] = TransitionBarrier(scene_motion_w_.Get(), scene_guides_state_, kUav);
@@ -1015,6 +1382,7 @@ bool NeuralPass::ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, R
   nf.render_height = work_height;
   nf.motion_scale_x = float(work_width);
   nf.motion_scale_y = float(work_height);
+  nf.depth_inverted = in.depth_inverted;
   nf.reset = reset;
   ID3D12Resource* result = scene_proxy_.Get();
   uint32_t result_index = 0;
@@ -1037,44 +1405,17 @@ bool NeuralPass::ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, R
     result = scene_model_[w].Get();
     result_index = w;
   }
-  (void)result_index;
+  ++scene_runs_;
+  if (reset) ++scene_total_resets_;
+  if (infer && REXCVAR_GET(rexnative_dlss5_dump) == int32_t(scene_runs_) &&
+      dump_frame_ == UINT64_MAX && result != scene_proxy_.Get())
+    DumpRecord(list, frame, scene_proxy_.Get(), &scene_proxy_state_, result,
+               &scene_model_state_[result_index]);
   if (infer) scene_infer_frame_ = frame;
   scene_carried_ = infer ? 0 : scene_carried_ + 1;
   scene_prev_inferred_ = infer;
 
-  // The metered white point in the log every 120 frames (a copy 120 frames old: long done).
-  if (c.white_fixed <= 0.0f && frame % 120 == 0) {
-    if (!scene_readback_) {
-      D3D12_HEAP_PROPERTIES rp = {};
-      rp.Type = D3D12_HEAP_TYPE_READBACK;
-      D3D12_RESOURCE_DESC rd = {};
-      rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-      rd.Width = kExposureBytes;
-      rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
-      rd.SampleDesc.Count = 1;
-      rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-      void* p = nullptr;
-      if (!Failed(device_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                   IID_PPV_ARGS(&scene_readback_)),
-                  "DLSS 5 exposure readback") &&
-          SUCCEEDED(scene_readback_->Map(0, nullptr, &p)))
-        scene_readback_data_ = static_cast<const float*>(p);
-    } else if (scene_readback_data_ && REXCVAR_GET(rexnative_dlss5_log_white)) {
-      REXLOG_INFO("ReXNative DLSS 5 (scene): white point {:.4f} (log2 {:.2f}) at frame {}, {} "
-                  "history resets since the last line", scene_readback_data_[4],
-                  scene_readback_data_[0], frame - 120, scene_resets_);
-      scene_resets_ = 0;
-    }
-    if (scene_readback_) {
-      D3D12_RESOURCE_BARRIER b =
-          TransitionBarrier(scene_exposure_.Get(), kUav, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      list->ResourceBarrier(1, &b);
-      list->CopyBufferRegion(scene_readback_.Get(), 0, scene_exposure_.Get(), 0, 32);
-      b = TransitionBarrier(scene_exposure_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kUav);
-      list->ResourceBarrier(1, &b);
-    }
-  }
+  ReadScene(list, frame);
 
   // The change stabilised over time (history flip-flops between two textures).
   {

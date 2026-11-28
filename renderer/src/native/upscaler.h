@@ -139,10 +139,26 @@ class Upscaler {
       deferred_ = true;
     }
   }
+  // The viewport of a scene draw that writes depth. D3D on the Xbox 360 scales x by a positive
+  // and y by a negative factor (clip space's y up, the picture's rows down): the picture
+  // upright. A game may draw its scene the other way round and have its post-processing turn it
+  // back. The upscalers do not mind; DLSS 5, which recognises what it sees, is given the scene
+  // upright (SceneInputs::flip_x/y). A turn in the game's matrices instead leaves the viewport
+  // as it is (Forza Horizon's, turned 180 degrees): NeuralPass reads that from the depth.
+  void NoteSceneViewport(float x_scale, float y_scale) {
+    ++pass_viewport_draws_;
+    pass_flip_x_ += x_scale < 0.0f;
+    pass_flip_y_ += y_scale > 0.0f;
+  }
   bool SceneResolveDue() {
     if (pass_drawn_ || !scene_passes_) {
       ++scene_passes_;
       resolved_depth_ = pass_depth_draws_ != 0 && !pass_gbuffer_;
+      if (pass_viewport_draws_ && !pass_gbuffer_) {
+        scene_flip_x_ = pass_flip_x_ * 2 > pass_viewport_draws_;
+        scene_flip_y_ = pass_flip_y_ * 2 > pass_viewport_draws_;
+      }
+      pass_viewport_draws_ = pass_flip_x_ = pass_flip_y_ = 0;
       if (pass_depth_draws_ && !pass_gbuffer_) {
         most_depth_draws_ = std::max(most_depth_draws_, pass_depth_draws_);
         if (pass_depth_draws_ * 4 >= most_depth_draws_) {
@@ -254,6 +270,9 @@ class Upscaler {
     uint32_t width = 0, height = 0;    // the render size
     float jitter_x = 0, jitter_y = 0;  // render pixels
     bool reset = false;                // the upscaling started over
+    DXGI_FORMAT depth_srv_format = DXGI_FORMAT_UNKNOWN;  // its depth plane's view
+    bool depth_inverted = true;
+    bool flip_x = false, flip_y = false;  // the scene drawn mirrored, upside down
   };
   bool upscaled_this_frame() const { return upscaled_frame_ == frame_ && upscaled_; }
 
@@ -380,6 +399,9 @@ class Upscaler {
   bool expect_depth_ = false, resolved_depth_ = false;
   bool pass_drawn_ = false;        // since the last scene resolve
   uint32_t pass_depth_draws_ = 0;  // the same, its draws writing depth
+  // The same draws' viewports (NoteSceneViewport): how many, how many mirrored, upside down.
+  uint32_t pass_viewport_draws_ = 0, pass_flip_x_ = 0, pass_flip_y_ = 0;
+  bool scene_flip_x_ = false, scene_flip_y_ = false;
   uint64_t match_frame_ = UINT64_MAX;  // NoteMotionMatch's frame and counts
   uint32_t matches_compared_ = 0, matches_refused_ = 0, motion_cuts_ = 0;
   uint64_t upscaled_frame_ = UINT64_MAX;

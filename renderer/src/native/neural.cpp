@@ -35,8 +35,12 @@ REXCVAR_DECLARE(double, rexnative_dlss5_transfer);
 REXCVAR_DECLARE(double, rexnative_dlss5_colour);
 REXCVAR_DECLARE(double, rexnative_dlss5_stability);
 REXCVAR_DEFINE_DOUBLE(rexnative_dlss5_intensity, 1.0, "ReXNative",
-                      "DLSS 5: intensity (0-2; 1 the modding community's baseline); with a look "
-                      "other than custom, a factor on the look's");
+                      "DLSS 5: intensity (0-1: the model takes no more than 1, measured); with a "
+                      "look other than custom, a factor on the look's");
+REXCVAR_DEFINE_DOUBLE(rexnative_dlss5_strength, 1.0, "ReXNative",
+                      "DLSS 5: a factor on the look's strength, how far the picture goes toward "
+                      "the model's (0.5-2: above 1 its change is amplified, in stops, as GITC "
+                      "Uplift's edit strength does)");
 REXCVAR_DEFINE_DOUBLE(rexnative_dlss5_structure, 1.0, "ReXNative",
                       "DLSS 5: local structure strength, fine detail (0-2)");
 REXCVAR_DEFINE_DOUBLE(rexnative_dlss5_tone, 1.0, "ReXNative",
@@ -59,8 +63,11 @@ REXCVAR_DEFINE_INT32(rexnative_dlss5_automask, 0, "ReXNative",
                      "DLSS 5's skin auto mask: 0 off (the white control mask alone: the effect "
                      "everywhere), 1 combined with the control mask by min (RTX Remix's), 2 on "
                      "with the control mask taking precedence");
-REXCVAR_DEFINE_INT32(rexnative_dlss5_preset, 0, "ReXNative",
-                     "DLSS 5: network preset (0 the DLL's default, 1 A, 2 B ...)");
+REXCVAR_DEFINE_INT32(rexnative_dlss5_preset, 1, "ReXNative",
+                     "DLSS 5: network preset. 1 A, the full (legacy) network, as GITC Uplift "
+                     "runs it; 0 the DLL's default, which in nvngx_dlssnr 310.9.16 is 2, B, the "
+                     "small FP8 network: half the change and less detail (measured), 5 ms less "
+                     "at 2560x1440 on an RTX 5060 Ti");
 REXCVAR_DEFINE_BOOL(rexnative_dlss5_compare, false, "ReXNative",
                     "DLSS 5 comparison: evaluated every frame, its result shown in frames 2-3 of "
                     "every 4 (a capture burst takes every other frame: frames without and with "
@@ -114,7 +121,14 @@ Texture2D<float4> nr : register(t1);
 Texture2D<float4> base : register(t2);
 RWTexture2D<float4> dst : register(u0);
 SamplerState lin : register(s0);
-cbuffer Constants : register(b0) { uint2 size; float2 uv_scale; float max_ratio; };
+cbuffer Constants : register(b0) {
+  uint2 size;
+  float2 uv_scale;
+  float max_ratio;
+  float strength;  // the look's transfer: the change times this, in stops (1 as the model made it)
+  float colour;    // the look's colour: 0 the game's hue (the change in luminance), 1 the model's
+};
+static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
 [numthreads(8, 8, 1)]
 void input_main(uint2 p : SV_DispatchThreadID) {
   if (any(p >= size)) return;
@@ -131,11 +145,17 @@ void compose_main(uint2 p : SV_DispatchThreadID) {
   if (max_ratio > 0.0) {
     // Ratio composition (the Skynizz fork's): each channel takes DLSS 5's ratio to its input,
     // at most max_ratio either way, so a dark pixel cannot turn into a bright colour (the
-    // flashes of blue seen on the player's car's dark rear window).
-    float3 r = clamp((n + 0.02) / (b + 0.02), 1.0 / max_ratio, max_ratio);
+    // flashes of blue seen on the player's car's dark rear window). The ratio of the luminance
+    // instead keeps the game's hue (colour 0); the strength scales it in stops.
+    float3 rc = (n + 0.02) / (b + 0.02);
+    float rl = (dot(n, kLuma) + 0.02) / (dot(b, kLuma) + 0.02);
+    float3 r = pow(max(lerp(float3(rl, rl, rl), rc, saturate(colour)), 1e-4), strength);
+    r = clamp(r, 1.0 / max_ratio, max_ratio);
     o = c.rgb * r;
   } else {
-    o = c.rgb + (n - b);
+    float3 d = n - b;
+    float dl = dot(d, kLuma);
+    o = c.rgb + strength * lerp(float3(dl, dl, dl), d, saturate(colour));
   }
   dst[p] = float4(max(o, 0.0), c.a);
 }
@@ -184,16 +204,20 @@ std::vector<SweepStep> ParseSweep() {
 }  // namespace
 
 Dlss5Values CurrentDlss5Values() {
-  const double factor = std::clamp(REXCVAR_GET(rexnative_dlss5_intensity), 0.0, 2.0);
+  // The model takes an intensity of 1 at most (1 and 2 gave the same output to the bit).
+  const double factor = std::clamp(REXCVAR_GET(rexnative_dlss5_intensity), 0.0, 1.0);
+  const double strength = std::clamp(REXCVAR_GET(rexnative_dlss5_strength), 0.0, 2.0);
   if (const Dlss5Look* l = FindDlss5Look(REXCVAR_GET(rexnative_dlss5_look)))
-    return {l->style, l->passes, float(std::min(2.0, l->intensity * factor)), l->structure,
-            l->tone, l->transfer, l->colour, l->stability, l->scale};
+    return {l->style, l->passes, float(std::min(1.0, l->intensity * factor)), l->structure,
+            l->tone, float(std::min(3.0, l->transfer * strength)), l->colour, l->stability,
+            l->scale};
   return {std::clamp(REXCVAR_GET(rexnative_dlss5_style), 0, 2),
           std::clamp(REXCVAR_GET(rexnative_dlss5_passes), 1, int(Dlss::kMaxNeuralPasses)),
           float(factor),
           float(std::clamp(REXCVAR_GET(rexnative_dlss5_structure), 0.0, 2.0)),
           float(std::clamp(REXCVAR_GET(rexnative_dlss5_tone), 0.0, 2.0)),
-          float(std::clamp(REXCVAR_GET(rexnative_dlss5_transfer), 0.0, 2.0)),
+          float(std::min(3.0, std::clamp(REXCVAR_GET(rexnative_dlss5_transfer), 0.0, 2.0) *
+                                  strength)),
           float(std::clamp(REXCVAR_GET(rexnative_dlss5_colour), 0.0, 1.0)),
           float(std::clamp(REXCVAR_GET(rexnative_dlss5_stability), 0.0, 0.95)),
           float(std::clamp(REXCVAR_GET(rexnative_dlss5_scale), 0.5, 1.0))};
@@ -274,7 +298,8 @@ void NeuralPass::ReadSettings(Dlss::NeuralSettings& s, uint32_t& passes) {
 
 bool NeuralPass::BeforeDraw(CommandStream* list, uint64_t frame, const uint32_t* regs,
                             RenderTargets& targets, Upscaler* upscaler, uint64_t ps_hash) {
-  if (SceneStage() || !Requested()) return false;  // the scene stage runs in Upscaler::Upscale
+  // The scene stage runs in Upscaler::Upscale.
+  if (StageSetting() == Stage::kScene || !Requested()) return false;
   if (!front_ || done_frame_ == frame || !upscaler || !upscaler->upscaled_this_frame())
     [[likely]]
     return false;
@@ -292,6 +317,9 @@ bool NeuralPass::BeforeDraw(CommandStream* list, uint64_t frame, const uint32_t*
   }
   if (composited_frame_ != frame) return false;
   done_frame_ = frame;
+  front_seen_frame_ = frame;
+  // Auto: the scene stage ran this frame (the finished image not known yet), not twice.
+  if (scene_done_frame_ == frame) return false;
   if (Skipped(composite_ps_)) return false;
   // The front end's stylized menus (silhouettes on white) turn grey through DLSS 5: it runs
   // while cars are being simulated (a race, a replay), or everywhere with
@@ -310,7 +338,8 @@ bool NeuralPass::BeforeDraw(CommandStream* list, uint64_t frame, const uint32_t*
 bool NeuralPass::CreateTargets(uint32_t width, uint32_t height, uint32_t mask_width,
                                uint32_t mask_height, uint32_t full_width, uint32_t full_height) {
   if (output_ && width == width_ && height == height_ && mask_width == mask_width_ &&
-      mask_height == mask_height_ && full_width == full_width_ && full_height == full_height_)
+      mask_height == mask_height_ && full_width == full_width_ && full_height == full_height_ &&
+      composed_ && composed_->GetDesc().Format == format_)
     return true;
   output_.Reset();
   mask_.Reset();
@@ -326,7 +355,9 @@ bool NeuralPass::CreateTargets(uint32_t width, uint32_t height, uint32_t mask_wi
   d.Height = height;
   d.DepthOrArraySize = 1;
   d.MipLevels = 1;
-  d.Format = format_;
+  // The model's output in half floats whatever the front buffer's format (the composition
+  // writes that one).
+  d.Format = kInputFormat;
   d.SampleDesc.Count = 1;
   d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   if (Failed(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
@@ -401,7 +432,7 @@ bool NeuralPass::CreateInputPass() {
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[0].DescriptorTable = {2, ranges};
   params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  params[1].Constants = {0, 0, 5};
+  params[1].Constants = {0, 0, 7};
   D3D12_STATIC_SAMPLER_DESC sampler = {};
   sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
   sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -451,7 +482,9 @@ void NeuralPass::Dispatch(CommandStream* list, uint64_t frame, uint32_t table,
   cpu.ptr += size_t(first) * input_stride_;
   for (uint32_t i = 0; i < 3; ++i) {
     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
-    sd.Format = srvs[i] ? srvs[i]->GetDesc().Format : kInputFormat;
+    sd.Format = !srvs[i]                                          ? kInputFormat
+                : i == 0 && color_view_format_ != DXGI_FORMAT_UNKNOWN ? color_view_format_
+                                                                      : srvs[i]->GetDesc().Format;
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     sd.Texture2D.MipLevels = 1;
@@ -464,19 +497,22 @@ void NeuralPass::Dispatch(CommandStream* list, uint64_t frame, uint32_t table,
   device_->CreateUnorderedAccessView(uav, nullptr, &ud, cpu);
   D3D12_GPU_DESCRIPTOR_HANDLE gpu = input_heap_->GetGPUDescriptorHandleForHeapStart();
   gpu.ptr += uint64_t(first) * input_stride_;
+  const Dlss5Values look = CurrentDlss5Values();
   struct {
     uint32_t size[2];
     float uv_scale[2];
-    float max_ratio;
+    float max_ratio, strength, colour;
   } constants = {{width, height},
                  {uv_scale_x, uv_scale_y},
-                 float(std::clamp(REXCVAR_GET(rexnative_dlss5_max_ratio), 0.0, 16.0))};
+                 float(std::clamp(REXCVAR_GET(rexnative_dlss5_max_ratio), 0.0, 16.0)),
+                 look.transfer,
+                 look.colour};
   ID3D12DescriptorHeap* heaps[] = {input_heap_.Get()};
   list->SetDescriptorHeaps(1, heaps);
   list->SetComputeRootSignature(input_signature_.Get());
   list->SetPipelineState(pso);
   list->SetComputeRootDescriptorTable(0, gpu);
-  list->SetComputeRoot32BitConstants(1, 5, &constants, 0);
+  list->SetComputeRoot32BitConstants(1, 7, &constants, 0);
   list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
 }
 
@@ -524,15 +560,25 @@ bool NeuralPass::Run(CommandStream* list, uint64_t frame, RenderTargets& targets
   uint32_t width = uint32_t(std::max(0, fp.x1 - fp.x0));
   uint32_t height = uint32_t(std::max(0, fp.y1 - fp.y0));
   RenderTarget* color = targets.GetColor(fp.regs, fp.source, uint32_t(fp.y1));
+  // The finished image: PGR4's 7e3 composite, or the 8-bit and 10-bit ones most games present
+  // (a gamma one, k_8_8_8_8_GAMMA, in a typeless resource: Iron Brigade), read and written
+  // through its typed view.
+  const DXGI_FORMAT f = !color                                         ? DXGI_FORMAT_UNKNOWN
+                        : color->srv_format != DXGI_FORMAT_UNKNOWN ? color->srv_format
+                                                                   : color->resource_format;
   if (!color || color->samples != 1 || fp.x0 != 0 || fp.y0 != 0 || !width || !height ||
-      color->resource_format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
-    REXNATIVE_WARN_ONCE("ReXNative DLSS 5: unexpected front buffer ({}x{} at {},{}, {} samples)",
-                   width, height, fp.x0, fp.y0, color ? color->samples : 0);
+      (f != DXGI_FORMAT_R16G16B16A16_FLOAT && f != DXGI_FORMAT_R10G10B10A2_UNORM &&
+       f != DXGI_FORMAT_R8G8B8A8_UNORM)) {
+    REXNATIVE_WARN_ONCE("ReXNative DLSS 5: unexpected front buffer ({}x{} at {},{}, {} samples, "
+                        "format {})",
+                        width, height, fp.x0, fp.y0, color ? color->samples : 0, int(f));
+    front_unusable_ = true;  // auto: the scene stage from now on
     return false;
   }
   const Upscaler::SceneInputs in = upscaler.ReadSceneInputs(list);
   if (!in.depth || !in.motion) return false;
-  format_ = color->resource_format;
+  format_ = f;
+  color_view_format_ = f;
   // The front buffer's host pixels (the resolution scale's); the rectangle read is in guest ones.
   const D3D12_RECT all = {0, 0, LONG(width), LONG(height)};
   const uint32_t guest_width = width, guest_height = height;
@@ -545,7 +591,7 @@ bool NeuralPass::Run(CommandStream* list, uint64_t frame, RenderTargets& targets
   width = std::max(8u, uint32_t(std::lround(full_width * work_scale)));
   height = std::max(8u, uint32_t(std::lround(full_height * work_scale)));
   if (work_scale > 0.999) width = full_width, height = full_height;
-  if (!CreateTargets(width, height, in.width, in.height, full_width, full_height) ||
+  if (!CreateTargets(width, height, width, height, full_width, full_height) ||
       !CreateInputPass())
     return false;
 
@@ -574,7 +620,7 @@ bool NeuralPass::Run(CommandStream* list, uint64_t frame, RenderTargets& targets
     if (!original_) {
       D3D12_HEAP_PROPERTIES hp = {};
       hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-      D3D12_RESOURCE_DESC d = output_->GetDesc();
+      D3D12_RESOURCE_DESC d = composed_->GetDesc();  // the front buffer's size and format
       d.Flags = D3D12_RESOURCE_FLAG_NONE;
       if (Failed(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
@@ -595,47 +641,42 @@ bool NeuralPass::Run(CommandStream* list, uint64_t frame, RenderTargets& targets
 
   PrepareInput(list, frame, color->resource.Get(), full_width, full_height, width, height);
 
+  // The scene's depth and motion at the model's size, upright as the finished image is (a scene
+  // the game draws turned, which its post-processing turns back: Forza Horizon).
+  bool flip_x = guides_flip_x_, flip_y = guides_flip_y_;
+  if (guides_frame_ != frame || guides_width_ != width || guides_height_ != height) {
+    // Not made after this frame's upscaling (a size change): from the depth there is now.
+    NeuralPass::SceneInputs gi;
+    gi.depth = in.depth;
+    gi.depth_srv_format = in.depth_srv_format;
+    gi.motion = in.motion;
+    gi.render_width = in.width;
+    gi.render_height = in.height;
+    gi.depth_inverted = in.depth_inverted;
+    ResolveOrientation(in.flip_x, in.flip_y, &flip_x, &flip_y);
+    if (!OrientGuides(list, frame, gi, width, height, flip_x, flip_y)) return false;
+  }
+  // The model's picture turned the other way up: its history starts over.
+  const int orientation = int(flip_x) + 2 * int(flip_y);
+  const bool turned = orientation != front_orientation_;
+  front_orientation_ = orientation;
+
   Dlss::NeuralFrame nf;
   nf.color = input_.Get();
   nf.output = output_.Get();
-  nf.depth = in.depth;
-  nf.motion = in.motion;
+  nf.depth = scene_depth_w_.Get();
+  nf.motion = scene_motion_w_.Get();
   nf.mask = mask_.Get();
   nf.width = width;
   nf.height = height;
-  nf.render_width = in.width;
-  nf.render_height = in.height;
-  nf.jitter_x = in.jitter_x;
-  nf.jitter_y = in.jitter_y;
-  nf.motion_scale_x = float(in.width);
-  nf.motion_scale_y = float(in.height);
-  nf.reset = in.reset || last_run_frame_ + 1 != frame;
-  const Dlss5Values v = CurrentDlss5Values();  // the look's, or the separate settings
-  nf.settings.intensity = v.intensity;
-  nf.settings.structure = v.structure;
-  nf.settings.tone = v.tone;
-  nf.settings.style = uint32_t(v.style);
-  nf.settings.preset = std::clamp(REXCVAR_GET(rexnative_dlss5_preset), 0, 7);
-  uint32_t passes = uint32_t(v.passes);
-  static const std::vector<SweepStep> sweep = ParseSweep();
-  if (!sweep.empty()) {
-    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - kStart).count();
-    for (const SweepStep& s : sweep) {
-      if (now < s.at) break;
-      nf.settings.style = s.settings.style;
-      nf.settings.intensity = s.settings.intensity;
-      nf.settings.structure = s.settings.structure;
-      nf.settings.tone = s.settings.tone;
-      passes = uint32_t(s.passes);
-    }
-    if (!(nf.settings == sweep_settings_) || passes != sweep_passes_) {
-      REXLOG_INFO("ReXNative DLSS 5 sweep at {:.1f} s: style {} intensity {} structure {} tone {} "
-                  "passes {}", now, nf.settings.style, nf.settings.intensity, nf.settings.structure,
-                  nf.settings.tone, passes);
-      sweep_settings_ = nf.settings;
-      sweep_passes_ = passes;
-    }
-  }
+  nf.render_width = width;
+  nf.render_height = height;
+  nf.motion_scale_x = float(width);
+  nf.motion_scale_y = float(height);
+  nf.depth_inverted = in.depth_inverted;
+  nf.reset = in.reset || last_run_frame_ + 1 != frame || turned;
+  uint32_t passes = 1;
+  ReadSettings(nf.settings, passes);
   const int32_t split = REXCVAR_GET(rexnative_dlss5_split);
   last_run_frame_ = frame;
   // Pass 1 reads input_ into output_, pass 2 output_ into work_, pass 3 work_ into output_:

@@ -99,7 +99,17 @@ well, from the next frame (it waited for a restart before).
   upscaler off it brings it on as DLAA at the game's resolution. The page picks a look, one set
   of DLSS 5's settings per kind of game (Cinematic,
   Cinematic with two passes, Natural, Stylized, Cel-shaded / 2D, Strong, or Custom), with its
-  intensity on top. `project` gives each game the look that suits it (`rexnative/dlss5.py`:
+  intensity and strength on top. Where it runs (`rexnative.dlss5_stage`, the page's **DLSS 5
+  on**): Automatic (the default) on the finished image before the HUD where the game composites
+  one, as the ReShade add-ons run DLSS 5 on the presented frame, and on the HDR scene elsewhere;
+  Finished image; Scene (HDR), before the game's colour grading, which then reworks the model's
+  light (in Forza Horizon its tone curve lifts the darkened asphalt into a grey veil). The
+  intensity stops at Full (the model takes no more than 1); the **strength**
+  (`rexnative.dlss5_strength`: Gentle 0.75, Normal 1, Strong 1.5, Strongest 2) takes the
+  model's change further, in stops, as GITC Uplift's edit strength does, with the look's colour
+  strength (0 keeps the game's hues) on the finished image too. The network is
+  `rexnative.dlss5_preset = 1`, the full one (NOTES.md, DLSS 5: what the model is given).
+  `project` gives each game the look that suits it (`rexnative/dlss5.py`:
   cel-shaded, anime and 2D games get Cel-shaded, cartoon and painterly 3D Stylized, racing two
   passes, realistic games Cinematic), after the modding community's findings (the Cinematic
   style and two passes on old console games; cel-shaded art only sharpened; a colour strength of

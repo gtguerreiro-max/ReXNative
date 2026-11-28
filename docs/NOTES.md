@@ -1251,6 +1251,59 @@ less. An 8-frame trace looped every 8 frames is not a fair test of this setting:
 model runs on the frame after the loop's cut decided between two results (27 or 42), so the
 comparison used a 60-frame trace, the first 20 frames of the last time through left out.
 
+## DLSS 5: what the model is given
+
+The user's report (2026-11-28): DLSS 5 in Forza Horizon looked as if it were off, nothing like the
+realistic pictures in the community's videos. A `--rexnative_dlss5_dump=N` diagnostic writes the
+model's input and output on the N-th frame it runs (`dlss5-N-input/output/change.png` in the
+capture folder, the change x4 around grey, and the mean change in the log), and frame traces of
+the same frames compared every setting. Three causes, each general.
+
+The network. `rexnative.dlss5_preset` was 0, the DLL's default, which in nvngx_dlssnr 310.9.16
+gives the same output as 2, B, the small FP8 network (GITC Uplift names them: Default, A Legacy,
+B Small FP8, and runs A). On the same input B changed the picture by 3.7 levels in 255 on
+average and removed detail (local contrast 6.2 in, 5.5 out); A changed it by 8.1 and added
+detail (6.2 to 7.4): the car's paint and glass took reflections, the trees and the asphalt fine
+structure. A costs 5 ms more at 2560x1440 on an RTX 5060 Ti (8.3 ms a frame without DLSS 5, 16.0
+with B, 21.0 with A, 24.3 with A in two passes at 0.8 of the size, replayed without the game).
+The default is 1 now. Intensity above 1 does nothing (1 and 2 gave the same output to the bit):
+the HUD's Strong intensity and the Strong look's 1.25 were 1, and the 0.5 the player had set
+halved the change. The strength (`rexnative.dlss5_strength`, the look's transfer) takes it
+further instead.
+
+The way up. Forza Horizon draws its scene turned 180 degrees (its post-processing turns it back):
+the model was shown the road at the top and the sky at the bottom, and a model that recognises
+what it sees changed half as much (3.7 levels with B, 6.8 upright). The scene's viewport does
+not say so (its x scale positive and y scale negative, as D3D on the Xbox 360 draws upright: the
+turn is in the game's matrices), so the depth does: the ground near the camera is at the bottom
+of an upright picture, the horizon and the sky far at the top, and a top-down camera has its
+far side at the top too. The encode measures how near the scene is in its top and bottom 30 %
+as drawn (one 8x8 group in four, into the exposure buffer), the renderer reads it every 30
+frames, and one band at least twice as near as the other turns the picture (two readings to
+decide, three to change its mind; a 2D scene at one depth gives none and stays upright). Forza
+Horizon: nearness 0.077 at the top, 0.001 at the bottom. The model gets the picture, its depth
+and its motion (negated) upright, its history starts over when that changes, and its change
+goes back the way the scene is drawn. The viewport's signs are still counted
+(`Upscaler::NoteSceneViewport`): a mirror left to right, which the depth cannot tell, comes from
+there.
+
+The stage. On the HDR scene before the game's grading (the OptiScaler forks' place), the
+model's change is judged on an exposure-normalised proxy and the game's tone curve then reworks
+it: Forza Horizon's lifted the asphalt the model had lightened a little into a grey veil (a mean
+change of 25 levels on the finished image, 8 in the model's own picture). The community's
+ReShade add-ons (GITC Uplift at Present, DLSS5-Feeder) run on the presented picture instead,
+which is what the model was trained on. The front stage did that for PGR4 only (its 7e3
+composite); it now takes the 8-bit and 10-bit finished images most games present, keeps the
+model's output in half floats and composes into the game's format, and gives the model the
+scene's depth and motion turned the way the finished image is, made right after the upscaling
+(at the HUD the game may have drawn over the scene's depth). `auto`, the default, runs on the
+finished image wherever the game draws an opaque composite into its front buffer and then its
+HUD over it, and on the scene elsewhere (a front buffer in another format, or none seen in 30
+frames). The composition takes the look's transfer as a strength (the change's ratio to that
+power, in stops) and its colour (the ratio of the luminance keeps the game's hue): Cinematic at
+strength 1.5 gave the car reflections of the sky and the cliff and gravel their detail, with
+the HUD as the game drew it; two passes at strength 2 overdid it (a magenta cliff).
+
 ## A stencil reference for each face
 
 Xenos has a stencil reference for back faces (`RB_STENCILREFMASK_BF`, with

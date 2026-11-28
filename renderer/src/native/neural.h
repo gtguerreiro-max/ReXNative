@@ -23,6 +23,7 @@
 #include "dlss.h"
 #include "render_targets.h"
 #include "resolve.h"
+#include "upscaler.h"
 
 #include <cstdint>
 #include <optional>
@@ -56,11 +57,24 @@ class NeuralPass {
     uint32_t render_width = 0, render_height = 0;
     float frame_ms = 16.7f;
     bool reset = false;
+    // The scene drawn mirrored left to right, upside down (Upscaler::NoteSceneViewport): the
+    // model is given it upright, and its change goes back the way the scene is.
+    bool flip_x = false, flip_y = false;
+    bool depth_inverted = true;  // reversed depth (near 1, far 0)
   };
-  static bool SceneStage();
-  // Whether DLSS 5 runs on this frame's scene (the stage, the GPU, F8, the player driving or
+  // Where DLSS 5 runs (--rexnative_dlss5_stage): on the HDR scene after the upscaling, on the
+  // finished image before the HUD, or (auto) on the finished image where the game composites
+  // one before its HUD and on the scene where it does not.
+  enum class Stage { kScene, kFront, kAuto };
+  static Stage StageSetting();
+  // Whether DLSS 5 runs on frame `frame`'s scene (the stage, the GPU, F8, the player driving or
   // --rexnative_dlss5_menus).
-  bool SceneWanted(const Dlss& dlss);
+  bool SceneWanted(const Dlss& dlss, uint64_t frame);
+  // After the upscaling of a frame whose scene stage does not run: the front stage's guides,
+  // from the scene's depth and motion while they are the scene's (the front stage runs at the
+  // HUD, by when the game may have drawn over its depth).
+  void AfterUpscale(CommandStream* list, uint64_t frame, const Dlss& dlss, const SceneInputs& in,
+                    uint32_t output_width, uint32_t output_height);
   // Records DLSS 5 over `scene` (the upscaler's output: linear light in R16G16B16A16_FLOAT,
   // width x height host pixels, its state tracked) into `list`. False when it did not run.
   bool ProcessScene(CommandStream* list, uint64_t frame, Dlss& dlss, RenderTarget* scene,
@@ -107,6 +121,48 @@ class NeuralPass {
   ComPtr<ID3D12Resource> scene_readback_;  // --rexnative_dlss5_log_white
   const float* scene_readback_data_ = nullptr;
   uint32_t scene_resets_ = 0;  // history resets (gaps, the upscaler's), for the log
+  // --rexnative_dlss5_dump: the model's input and output (and the white point) of one frame read
+  // back, written as PNGs once the GPU is done with that frame.
+  void DumpRecord(CommandStream* list, uint64_t frame, ID3D12Resource* input,
+                  D3D12_RESOURCE_STATES* input_state, ID3D12Resource* output,
+                  D3D12_RESOURCE_STATES* output_state);
+  void DumpWrite();
+  // Which way up the scene is drawn (the viewport's flips, or --rexnative_dlss5_orientation),
+  // logged when it changes.
+  void ResolveOrientation(bool viewport_x, bool viewport_y, bool* flip_x, bool* flip_y);
+  // The front stage's guides: the scene's depth and motion (render size, the way up the scene is
+  // drawn) at the model's working size, upright as the finished image is, into scene_depth_w_ and
+  // scene_motion_w_ (left readable).
+  bool OrientGuides(CommandStream* list, uint64_t frame, const SceneInputs& in,
+                    uint32_t work_width, uint32_t work_height, bool flip_x, bool flip_y);
+  // The front stage: the frame its composite and HUD were last seen in, whether its front buffer
+  // is one it cannot take (auto: the scene stage then), and this frame's guides (AfterUpscale).
+  uint64_t front_seen_frame_ = UINT64_MAX;
+  bool front_unusable_ = false;
+  bool FrontActive(uint64_t frame) const {
+    return !front_unusable_ && front_seen_frame_ != UINT64_MAX && frame <= front_seen_frame_ + 30;
+  }
+  uint64_t guides_frame_ = UINT64_MAX;
+  uint32_t guides_width_ = 0, guides_height_ = 0;
+  bool guides_flip_x_ = false, guides_flip_y_ = false;
+  ComPtr<ID3D12Resource> dump_[3];
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT dump_fp_ = {};
+  uint64_t dump_frame_ = UINT64_MAX;  // the frame the copies were recorded in
+  uint32_t scene_runs_ = 0, scene_total_resets_ = 0;
+  int scene_orientation_logged_ = 0;  // 1 + flip_x + 2 * flip_y as last logged
+  int scene_orientation_ = 0, front_orientation_ = 0;  // flip_x + 2 * flip_y last run
+  // Which way up the scene is drawn, from its depth (NoteDepthBands): -1 not known yet (the
+  // viewport's), 0 upright, 1 upside down; the readings in a row that disagree with it.
+  int depth_flip_y_ = -1, depth_flip_votes_ = 0;
+  int scene_stage_logged_ = 0;  // auto: 1 the scene stage logged, 2 the front stage
+  bool viewport_flip_y_ = false;
+  uint64_t scene_readback_frame_ = UINT64_MAX;
+  // Every 30 frames: the exposure buffer read back (the white point's log, the depth bands).
+  void ReadScene(CommandStream* list, uint64_t frame);
+  // The depth bands' sums (encode_main): the ground near the camera at the bottom of the picture
+  // as drawn is an upright scene, at the top one drawn upside down.
+  void NoteDepthBands(uint32_t top_sum, uint32_t top_count, uint32_t bottom_sum,
+                      uint32_t bottom_count);
   D3D12_RESOURCE_STATES scene_guides_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES scene_proxy_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES scene_model_state_[2] = {D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -179,6 +235,8 @@ class NeuralPass {
                 ID3D12Resource* const srvs[3], ID3D12Resource* uav, DXGI_FORMAT uav_format,
                 uint32_t width, uint32_t height, float uv_scale_x, float uv_scale_y);
   ComPtr<ID3D12Resource> work_, composed_;
+  // The front buffer's typed view (a gamma target's resource is typeless): Dispatch's t0.
+  DXGI_FORMAT color_view_format_ = DXGI_FORMAT_UNKNOWN;
   D3D12_RESOURCE_STATES work_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   D3D12_RESOURCE_STATES composed_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   ComPtr<ID3D12PipelineState> compose_pso_;

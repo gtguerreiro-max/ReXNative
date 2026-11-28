@@ -886,6 +886,10 @@ Upscaler::SceneInputs Upscaler::ReadSceneInputs(CommandStream* list) {
   in.jitter_x = jitter_[0];
   in.jitter_y = jitter_[1];
   in.reset = scene_reset_;
+  in.depth_srv_format = scene_depth_->srv_format;
+  in.depth_inverted = wanted_kind_.depth_inverted;
+  in.flip_x = scene_flip_x_;
+  in.flip_y = scene_flip_y_;
   return in;
 }
 
@@ -1028,8 +1032,7 @@ RenderTarget* Upscaler::Upscale(CommandStream* list, RenderTargets& targets,
   }
   // This port: DLSS 5 on the HDR scene DLAA just made (neural.h's scene stage), before the
   // game's exposure, bloom, motion blur and tone mapping read it.
-  if (neural_ && neural_->SceneWanted(dlss_)) {
-    Time(list, GpuTimer::kUpscaleNeural);
+  if (neural_) {
     NeuralPass::SceneInputs in;
     in.depth = depth->resource.Get();
     in.depth_srv_format = depth->srv_format;
@@ -1038,7 +1041,15 @@ RenderTarget* Upscaler::Upscale(CommandStream* list, RenderTargets& targets,
     in.render_height = render_height_;
     in.frame_ms = frame_ms_ > 0.0f ? frame_ms_ : 16.7f;
     in.reset = reset_;
-    neural_->ProcessScene(list, frame_, dlss_, &output_, OutputWidth(), OutputHeight(), in);
+    in.flip_x = scene_flip_x_;
+    in.flip_y = scene_flip_y_;
+    in.depth_inverted = kind.depth_inverted;
+    if (neural_->SceneWanted(dlss_, frame_)) {
+      Time(list, GpuTimer::kUpscaleNeural);
+      neural_->ProcessScene(list, frame_, dlss_, &output_, OutputWidth(), OutputHeight(), in);
+    } else {
+      neural_->AfterUpscale(list, frame_, dlss_, in, OutputWidth(), OutputHeight());
+    }
   }
   if (frame_generation_) {
     Time(list, GpuTimer::kUpscaleFrameGeneration);

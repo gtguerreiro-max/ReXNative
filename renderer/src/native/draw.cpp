@@ -5072,6 +5072,14 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
                           (depth_control.z_write_enable ||
                            REXCVAR_GET(rexnative_upscaler_depth_test) || up->deferred()),
                       gbuffer);
+    // Which way up the scene is drawn, from its geometry's viewport (screen-space vertices,
+    // without the scale, are upright).
+    if (depth_control.z_enable && depth_control.z_write_enable) {
+      const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+      up->NoteSceneViewport(
+          vte.vport_x_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE) : 1.0f,
+          vte.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE) : -1.0f);
+    }
     if (up->upscaled_this_frame() && !up->post_scene())
       up->EnterPostScene(list, r.render_targets(), SurfaceRegsFromRegisters(s.regs));
     // FSR's reactive mask: the scene before its first blended draw that writes no depth, in a
