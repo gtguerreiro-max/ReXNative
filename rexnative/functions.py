@@ -203,6 +203,8 @@ _ADDI = re.compile(r'^addi (r\d+),(r\d+),(-?\d+)$')
 _LI = re.compile(r'^li (r\d+),(-?\d+)$')
 _ADDIS = re.compile(r'^addis (r\d+),(r\d+),(-?\d+)$')
 _SCALE = re.compile(r'^rlwinm (r\d+),(r\d+),2,0,29$')
+# The index masked as it is scaled (`rlwinm r10,r3,2,27,29`: r3 & 7, times four): its own bound.
+_SCALE_MASK = re.compile(r'^rlwinm (r\d+),(r\d+),2,([1-9]|[12]\d),29$')
 _LWZX = re.compile(r'^lwzx (r\d+),(r\d+),(r\d+)$')
 _MTCTR = re.compile(r'^mtctr (r\d+)$')
 _MR = re.compile(r'^mr (r\d+),(r\d+)$')
@@ -295,6 +297,20 @@ def _far_bound(insns, i, index, back, far=200):
     return None
 
 
+def _switched_bctrs(generated):
+    """{function start: [whether codegen wrote a `switch` there, for each bctr in listing order]}
+    (or an indirect tail call, which works whatever the table holds)."""
+    out = {}
+    for path in glob.glob(os.path.join(generated, '*_recomp.*.cpp')):
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        for part in re.split(r'^DEFINE_REX_FUNC\(sub_', text, flags=re.M)[1:]:
+            # the code up to the next instruction's comment (a hook's call may come first)
+            out[int(part[:8], 16)] = ['\tswitch (' in m.group(1) for m in re.finditer(
+                r'^\t// bctr *\n((?:(?!\t//).*\n)*)', part, re.M)]
+    return out
+
+
 def jump_tables(generated, image_path, back=24, all_tables=False):
     """The jump tables codegen cut short: [(bctr address, register, [targets], by_target)]. A table
     is read from the image with as many entries as its bound check allows (cmplwi rA,N; bgt:
@@ -313,8 +329,10 @@ def jump_tables(generated, image_path, back=24, all_tables=False):
 
     tree = listing.load(generated)
     out = []
+    switched = None
     for f, insns in tree.funcs.items():
         emitted = {a for a, _ in insns}
+        bctrs = [a for a, t in insns if t.strip() == 'bctr']
         for i, (addr, text) in enumerate(insns):
             if text.strip() != 'bctr' or i < 5:
                 continue
@@ -331,11 +349,17 @@ def jump_tables(generated, image_path, back=24, all_tables=False):
             # addis r27,r27,-30208; lwzx r3,r3,r27). The index is then overwritten before the
             # bctr, which codegen cannot switch on (its switch reads the index register at the
             # bctr): it took the bctr for a tail call and emitted none of the cases.
+            # A third form: `lis rT,hi` + `addi rT,rT,lo` in the load's second operand, which the
+            # target overwrites (Beautiful Katamari's 8222E438: lis r11; addi r11,r11,-26968;
+            # rlwinm r10,r10,2,0,29; lwzx r11,r10,r11; mtctr r11; bctr). Codegen switches on the
+            # target register with the index's labels: every case traps (ILLEGAL_INSTRUCTION at
+            # its first frame there, on 8222E460, case 0).
             form = None
             scales = {}  # the scaled index register: the register it was scaled from
+            masks = {}  # a scaled index masked as it was scaled: its bound
 
             def scale_src():
-                return scales.get(lwzx[0] if form == 'li' else lwzx[1])
+                return scales.get(lwzx[0] if form in ('li', 'lis2') else lwzx[1])
 
             for j in range(i - 2, max(-1, i - back), -1):
                 t = insns[j][1]
@@ -345,12 +369,20 @@ def jump_tables(generated, image_path, back=24, all_tables=False):
                         lwzx = (m.group(2), m.group(3))
                     continue
                 m = _ADDI.match(t)
-                if (m and lo is None and form != 'li' and m.group(1) == lwzx[0] and
+                if (m and lo is None and form is None and m.group(1) == lwzx[1] and
+                        m.group(2) == lwzx[1] and lwzx[1] == target_reg and
+                        lwzx[0] != lwzx[1]):
+                    lo, form = int(m.group(3)), 'lis2'
+                    continue
+                if (m and lo is None and form in (None, 'lis') and m.group(1) == lwzx[0] and
                         m.group(2) == lwzx[0]):
                     lo, form = int(m.group(3)), 'lis'
                     continue
                 m = _LIS.match(t)
-                if m and hi is None and form != 'li' and m.group(1) == lwzx[0]:
+                if m and hi is None and form == 'lis2' and m.group(1) == lwzx[1]:
+                    hi = int(m.group(2))
+                    continue
+                if m and hi is None and form in (None, 'lis') and m.group(1) == lwzx[0]:
                     hi, form = int(m.group(2)), 'lis'
                     continue
                 m = _ADDIS.match(t)
@@ -365,6 +397,11 @@ def jump_tables(generated, image_path, back=24, all_tables=False):
                 m = _SCALE.match(t)
                 if m and m.group(1) in lwzx and m.group(1) not in scales:
                     scales[m.group(1)] = m.group(2)
+                    continue
+                m = _SCALE_MASK.match(t)
+                if m and form == 'lis2' and m.group(1) in lwzx and m.group(1) not in scales:
+                    scales[m.group(1)] = m.group(2)
+                    masks[m.group(1)] = (1 << (30 - int(m.group(3)))) - 1
                     continue
                 m = _CMPLWI.match(t)
                 if m and scale_src() and j + 1 < len(insns) and bound is None:
@@ -385,9 +422,35 @@ def jump_tables(generated, image_path, back=24, all_tables=False):
                         break
             if None in (lo, hi) or scale_src() is None:
                 continue
-            by_target = form == 'li'
+            if form == 'lis2':
+                # Only where codegen wrote that switch (8223B620's, the same form, is an indirect
+                # tail call, which works).
+                if switched is None:
+                    switched = _switched_bctrs(generated)
+                flags = switched.get(f, [])
+                n = bctrs.index(addr)
+                if not (n < len(flags) and flags[n]):
+                    continue
+            by_target = form in ('li', 'lis2')
             if by_target and bound is None:
                 bound = _far_bound(insns, i, scale_src(), back)
+            if form == 'lis2' and bound is None:
+                bound = masks.get(lwzx[0])
+            if form == 'lis2' and bound is None:
+                # No bound at all (8222E438's index is a global's, its state): the entries up to
+                # the first that is neither code within 64 KB after the bctr nor a function's
+                # start (its 4 cases there, then 82997420, a function: state 4 reached it on its
+                # first frames; then 8200097C, not code).
+                t0 = ((hi << 16) + lo) & 0xFFFFFFFF
+                k = 0
+                while k < 512 and base <= t0 + 4 * k < base + size - 4:
+                    t = word(t0 + 4 * k)
+                    if not (addr < t < min(addr + 0x10000, code0 + code_size) or t in tree.funcs):
+                        break
+                    k += 1
+                if not k:
+                    continue
+                bound = k - 1
             table = ((hi << 16) + lo) & 0xFFFFFFFF
             if bound is None:
                 # No bound check (the index from a mask: Bink's 8362CDC0 in The Bureau, r19 from
@@ -411,8 +474,8 @@ def jump_tables(generated, image_path, back=24, all_tables=False):
             targets = [word(table + 4 * k) for k in range(bound + 1)]
             if not all(code0 <= t < code0 + code_size for t in targets):
                 continue
-            if not all_tables and all(t in emitted for t in targets):
-                continue
+            if not all_tables and form != 'lis2' and all(t in emitted for t in targets):
+                continue  # (lis2: codegen's switch is on the wrong register, whatever it read)
             # A table whose index is overwritten: the switch is on the loaded target, which a
             # hook at the bctr turns back into its index (project.write_switch_tables).
             out.append((addr, int((target_reg if by_target else scale_src())[1:]), targets,

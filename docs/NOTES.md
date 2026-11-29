@@ -33,6 +33,15 @@ made functions; codegen handles their calls.
   binary's own target) turns that target back into its index first. The register is the
   compiler's temporary for `mtctr`, dead after the jump. The listing leaves `cr0` out (`cmplwi
   r3,5`, `bgt 0x...`), which the bound check now reads as cr0.
+- **The table's register overwritten by its target** (`lis r11` + `addi r11,r11,lo`, `rlwinm
+  r10,r10,2,0,29`, `lwzx r11,r10,r11`, `mtctr r11`, `bctr`): codegen wrote a `switch` on r11, the
+  target, with the index's labels, so every case trapped (Beautiful Katamari's 8222E438, which
+  dispatches on a global state: ILLEGAL_INSTRUCTION at its first frame, 0 frames). The same hook as
+  above turns the target into its index. The bound is the `cmplwi`, the mask the index was scaled
+  with (`rlwinm r10,r3,2,27,29`: 8), or with neither the entries that are code near the `bctr` or
+  a function's start (8222E438's fifth, 82997420, state 4, reached at boot). Only where codegen
+  wrote that `switch`: the same form written as an indirect tail call (8223B620) works. A hooked
+  table read longer by a later rule is written again whole.
 - **XEX DLL modules** get the same search, over their own image: `--rexnative_dump_image` loads
   each module first (`LoadUserModule` without its entry point, in that run only) and writes
   `run/image.<module>.bin` beside `run/image.bin`; its tables go to `switch_tables.<module>.toml`,

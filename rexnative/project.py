@@ -987,7 +987,11 @@ def write_switch_tables(work, found, binary='default'):
                 addr = int(a.group(1), 16)
                 have[addr] = (int(r.group(1)), [int(x, 16) for x in labels], addr in hooked)
     found = [(t[0], t[1], t[2], t[3] if len(t) > 3 else False) for t in found]
-    new = [(a, reg, t, hook) for a, reg, t, hook in found if a not in have]
+    # A hooked table read longer now (a rule learned since: Beautiful Katamari's 8222E454, 4
+    # entries, then 5, its state 4 trapping) is given again whole.
+    new = [(a, reg, t, hook) for a, reg, t, hook in found if a not in have or (
+        hook and have[a][2] and reg == have[a][0] and len(t) > len(have[a][1]) and
+        t[:len(have[a][1])] == have[a][1])]
     if not new:
         return []
     for a, reg, t, hook in new:
