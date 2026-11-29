@@ -214,6 +214,14 @@ resolve from the top that continues a seen surface past its pitch now widens the
 (`SceneNoteResolve`), and for a scene wider than its pitch each tile of its whole height copies
 its part of the upscaled output (`Upscaler::IsSceneResolve`).
 
+Catherine (2026-11-29) draws the same two 640x720 2x MSAA tiles, but calls BeginTiling with
+D3DTILING_SKIP_FIRST_TILE_CLEAR: BeginTiling makes no clear of its own, and the host surface,
+which learns its width from that clear, stayed 640 wide. The game then clears with ClearF
+{0, 0, 1280, 720} inside the tiling; every draw was cut at x 640 and the right tile's resolve
+copied nothing (only the left half of the screen showed, its intro and title included). A
+clear made while the tile count is above 1 whose rectangle reaches past the pitch now widens the
+surface as BeginTiling's does (`RenderTargets::Clear`).
+
 ## A clear inside predicated tiling
 
 The GPU runs the calls between BeginTiling and EndTiling once for each tile, every tile at the

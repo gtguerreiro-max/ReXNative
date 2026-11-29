@@ -630,7 +630,12 @@ void RenderTargets::Clear(CommandStream* list, const SurfaceRegs& regs, uint32_t
   const std::vector<D3D12_RECT>& edram = p.edram_rects.empty() ? p.rects : p.edram_rects;
   // BeginTiling's clear (edram_rects set, rects the tiles): tiles side by side make the surface
   // wider than its pitch (WidthFor).
-  if (!p.edram_rects.empty()) {
+  // The same from a clear the game makes inside the tiling, its rectangle the whole screen past
+  // the pitch: Catherine calls BeginTiling with D3DTILING_SKIP_FIRST_TILE_CLEAR (no clear of its
+  // own) and then ClearF {0, 0, 1280, 720} on its two 2x MSAA tiles of 640x720, side by side
+  // (pitch 640); the surface stayed 640 wide, every draw was cut at x 640 and the right tile's
+  // resolve copied nothing: only the left half of the screen showed.
+  if (!p.edram_rects.empty() || (p.tiling && !p.rects.empty())) {
     const uint32_t pitch = regs.surface_info & 0x3FFF;
     uint32_t right = 0;
     for (const D3D12_RECT& r : p.rects) right = std::max(right, uint32_t(std::max<LONG>(r.right, 0)));
