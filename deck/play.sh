@@ -248,6 +248,14 @@ mkdir -p "$STEAM_COMPAT_DATA_PATH" "$here/logs"
 cd "$here"
 # ReXGlue v0.11 writes logs/<name>_NNN.log beside the game (log.file_name is the name alone) and
 # removes old runs itself.
+# Snapshots (the settings menu's Y): the renderer keeps the newest five, each with a trace of tens of
+# MB and the frame journal; on the Deck, short of space, the newest REXNATIVE_SNAPSHOTS_KEPT (3)
+# stay (the ReXNative Manager copies them to the PC with a report).
+keep=${REXNATIVE_SNAPSHOTS_KEPT:-3}
+if [[ -d $here/snapshots && $keep =~ ^[0-9]+$ ]]; then
+  find "$here/snapshots" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn |
+    tail -n +$((keep + 1)) | cut -d' ' -f2- | while IFS= read -r old; do rm -rf -- "$old"; done
+fi
 # waitforexitandrun, as Steam starts Proton: GE-Proton runs its protonfixes and upscaler setup
 # (PROTON_FSR4_UPGRADE) only then.
 # try.flags, if present: flags for one try (python -m rexnative deck --try), on one line.
