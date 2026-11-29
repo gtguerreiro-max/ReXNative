@@ -636,7 +636,8 @@ static_assert(offsetof(PipelineKey, depth_bias) == 28 && offsetof(PipelineKey, d
 // 2: depth bias zero with dynamic depth bias; 3: pixel shaders specialized for unsigned textures;
 // 4: tessellation; 5: SDK patches 0049-0055 (the pixel modification bit that was textures_unorm8
 // is now rt0_premult_rgb_src_alpha, and the translation of every shader changed)
-constexpr uint32_t kPipelineKeyVersion = 5;
+// (4 again with a kit before 0049: its translations are the ones version 4 stored.)
+constexpr uint32_t kPipelineKeyVersion = REXNATIVE_SDK_0049 ? 5 : 4;
 
 enum class BlendFactor : uint8_t {
   kZero,
@@ -4934,9 +4935,11 @@ void DrawRenderer::Impl::FillSystemConstants(const DrawState& s, const RegisterF
     sys.texture_swizzled_signs[i >> 2] |= uint32_t(signs[i]) << ((i & 3) * 8);
     // What Xenos returns for the fetch (Q16 fractions, integer scales, biased widths: SDK patch
     // 0049, Xenia Canary's texture_integer_scale_bits).
+#if REXNATIVE_SDK_0049
     xenos::TextureFetch fetch_constant;
     std::memcpy(&fetch_constant, s.fetch(i), sizeof(fetch_constant));
     sys.texture_integer_scale_bits[i] = TextureIntegerScaleBits(fetch_constant, signs[i]);
+#endif
     if (profile::On()) {
       const uint32_t* f = s.fetch(i);
       const uint8_t sg = signs[i];
@@ -5179,7 +5182,8 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   if (motion) mods = WithMotionVectors(mods);
   // RT0 blended with MIN or MAX, SRC_ALPHA and ONE: the shader premultiplies by alpha, the source
   // factor D3D12's blender ignores for MIN and MAX and Xenos applies (Xenia canary 0676416).
-  if (mods.pixel_shader_used && ps && (ps->GetWritesColorTargets() & 1)) {
+  if (REXNATIVE_SDK_0049 && mods.pixel_shader_used && ps && (ps->GetWritesColorTargets() & 1)) {
+#if REXNATIVE_SDK_0049
     const auto bc = regs.Get<reg::RB_BLENDCONTROL>(kBlendControlRegs[0]);
     const auto min_max = [](xenos::BlendOp op) {
       return op == xenos::BlendOp::kMin || op == xenos::BlendOp::kMax;
@@ -5192,6 +5196,7 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
                                        bc.alpha_srcblend == xenos::BlendFactor::kSrcAlpha &&
                                        bc.alpha_destblend == xenos::BlendFactor::kOne;
     mods.pixel = pm.value;
+#endif
   }
   const uint64_t generic_pixel_mod = mods.pixel;
   mods.pixel = SpecializePixelTextures(mods.pixel, s.fetch(0), mods_memo.ps_textures,
@@ -5655,6 +5660,11 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   // (SystemConstants::texture_integer_scale_bits, SDK patch 0049).
   uint32_t fetch_constants[32 * 6];
   std::memcpy(fetch_constants, &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof(fetch_constants));
+#if !REXNATIVE_SDK_0049
+  // A kit before 0049: the integer range folded into exp_adjust of the copy (integer_fetch.h).
+  rex::graphics::AdjustIntegerTextureFetchConstants(fetch_constants,
+                                                    &regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0]);
+#endif
   bool ok =
       UploadCbv(cb_system, &sys, sizeof(sys), kBindlessRoot_SystemConstants, list) &&
       CommitCbv(cb_float_vs, kBindlessRoot_FloatConstantsVertex, list) &&

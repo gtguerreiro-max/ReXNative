@@ -18,7 +18,16 @@
 #include <rex/xenos/draw_hook.h>
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
+// SDK patches 0049-0055 (Xenia canary's texel values, MIN/MAX premultiply): a kit built before
+// them (the Steam Deck's, packed on the PC by make-rexglue-kit.sh) has integer_fetch.h instead,
+// and the renderer then folds integer fetches into exp_adjust as it did before 0049.
+#if __has_include(<rex/xenos/texture_integer_scale.h>)
+#define REXNATIVE_SDK_0049 1
 #include <rex/xenos/texture_integer_scale.h>
+#else
+#define REXNATIVE_SDK_0049 0
+#include <rex/xenos/integer_fetch.h>
+#endif
 #include <rex/xenos/register.h>
 #include <rex/xenos/state.h>
 #include <rex/xenos/texture.h>
@@ -31,7 +40,11 @@ namespace xenos = ::rex::xenos;
 namespace reg = ::rex::xenos::reg;
 namespace texture_util = ::rex::xenos;
 namespace ucode = ::rex::xenos::ucode;
+#if REXNATIVE_SDK_0049
 using ::rex::xenos::TextureIntegerScaleBits;
+#else
+using ::rex::xenos::AdjustIntegerTextureFetchConstants;
+#endif
 using ::rex::xenos::GetPixelConstantHook;
 using ::rex::xenos::PixelConstantHook;
 using ::rex::xenos::Register;

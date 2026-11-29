@@ -93,6 +93,11 @@ patches are MIT ([THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)). The rende
 shaders (`renderer/src/native/shaders`) are the prebuilt bytecode of the ReXGlue v0.10 SDK's
 presenter (BSD-3-Clause), built from AMD's FidelityFX FSR 1 (MIT). No game data is in any of them.
 
+A kit packed before 0049 (the Steam Deck's, `make-rexglue-kit.sh` on the PC) still builds: the
+renderer sees no `rex/xenos/texture_integer_scale.h` (`REXNATIVE_SDK_0049` in
+`renderer/src/native/sdk.h`), folds integer fetches into exp_adjust as before 0049, leaves 0052's
+MIN/MAX premultiply out and keeps pipeline key version 4. Pack the kit again to get 0049 onward.
+
 ## Updating
 
 `scripts\update-sdk.ps1` moves the SDK to a newer ReXGlue commit, by default the newest nightly
