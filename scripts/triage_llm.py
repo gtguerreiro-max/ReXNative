@@ -89,9 +89,11 @@ PROFILES = {
     # Ternary Bonsai 2.5 27B (PrismML, from Qwen3.8-27B; best as its PTQ1_0-mtp file on PrismML's
     # llama.cpp build with --spec-type draft-mtp, docs/DEBUGGING.md): thinks by default; reasoning_effort
     # medium or xhigh (default; low behaves as xhigh); thinking sampling below, min_p 0 given
-    # explicitly (llama.cpp's default is 0.05); 16k tokens leave room for the thinking.
+    # explicitly (llama.cpp's default is 0.05); 32k tokens leave room for the thinking (a busy report,
+    # Forza Motorsport 4's track with 134 glitch frames, thought past 16k without an answer; with
+    # the prompt it still fits a 49k context).
     'bonsai': {'sampling': 'temperature=1.0,top_p=0.95,top_k=20,min_p=0.0,presence_penalty=0.0',
-               'effort': 'medium', 'max_tokens': 16384},
+               'effort': 'medium', 'max_tokens': 32768},
 }
 
 PROMPT = """You help debug ReXNative, a native Direct3D 12 renderer for Xbox 360 games recompiled
@@ -282,17 +284,23 @@ def content_with_pictures(prompt, files):
     return parts
 
 
-def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=None, pictures=()):
+def ask(url, model, prompt, effort, timeout, max_tokens, sampling, schema=None, pictures=(), prefill=None):
     # Inkling 2's chat template takes reasoning_effort (a level or 0.0-0.99, default high = 0.9)
     # and puts it in a system message of its own; `none` (0.0) still thinks a little. Sampling as
     # Thinking Machines evaluates it and Unsloth recommends: temperature 1, top-p 1, top-k 0,
     # min-p 0 (--sampling).
     content = content_with_pictures(prompt, pictures) if pictures else prompt
-    body = {'model': model, 'messages': [{'role': 'user', 'content': content}],
-            'max_tokens': max_tokens,
+    messages = [{'role': 'user', 'content': content}]
+    if prefill:
+        # The model's own answer begun (its thinking so far, closed): llama-server continues the last
+        # assistant message, so what comes is the answer that thinking leads to.
+        messages.append({'role': 'assistant', 'content': prefill})
+    body = {'model': model, 'messages': messages, 'max_tokens': max_tokens,
             'chat_template_kwargs': {'reasoning_effort': effort_value(effort)}}
     body.update(sampling)
-    if schema:
+    # Not with a prefill: llama-server's grammar sampler then has to accept the prefilled <think> and
+    # refuses the request ("empty grammar stack"); the answer after the closed thinking is JSON anyway.
+    if schema and not prefill:
         body['response_format'] = {'type': 'json_schema',
                                    'json_schema': {'name': 'triage', 'schema': schema}}
     req = urllib.request.Request(url.rstrip('/') + '/chat/completions', data=json.dumps(body).encode(),
@@ -347,6 +355,10 @@ def main():
     ap.add_argument('--note', default='',
                     help='what the player said they saw (in a report): the model weighs the '
                          'report against it')
+    ap.add_argument('--prompt-out', metavar='FILE',
+                    help='write the question (its text, the pictures it names, the answer\'s form) to FILE '
+                         'as JSON instead of asking a server: for another model to answer it (the '
+                         'ReXNative Manager asks Claude\'s small model with it)')
     ap.add_argument('--crash', action='store_true',
                     help='the folder holds a crash card (crash.md, scripts/crash_card.py) instead of '
                          'a triage: the model says the cause, where the fix goes and what to do')
@@ -384,15 +396,36 @@ def main():
         schema = SCHEMA if a.schema else None
     if a.note.strip():
         prompt += NOTE.format(note=' '.join(a.note.split())[:800])
+    if a.prompt_out:
+        with open(a.prompt_out, 'w', encoding='utf-8') as f:
+            json.dump({'prompt': prompt, 'pictures': pictures, 'schema': CRASH_SCHEMA if a.crash else SCHEMA,
+                       'class': cls, 'crash': a.crash}, f, indent=1)
+        return
     content, reasoning, finish, usage, timings, secs = ask(a.url, a.model, prompt, a.effort, a.timeout,
                                                           a.max_tokens, sampling_of(a.sampling),
                                                           schema, pictures)
+    retry = None
+    if finish == 'length' and not content.strip() and reasoning.strip():
+        # The thinking used every token and no answer came (Bonsai 2.5 on a busy report: 134 glitch
+        # frames, 16,384 tokens of thinking in 201 s, Forza Motorsport 4, 30-11). The thinking is kept:
+        # it goes back as the start of the model's answer, closed, and the model writes the answer
+        # it leads to (the server continues the message; the grammar holds the answer to the form).
+        first_secs = secs
+        prefill = ('<think>\n%s\n\n(Time is up: the answer now, from what is above.)\n</think>\n\n'
+                   % reasoning.strip())
+        content, _, finish, usage2, timings, secs = ask(
+            a.url, a.model, prompt, a.effort, a.timeout, 2048, sampling_of(a.sampling), schema, pictures,
+            prefill=prefill)
+        content = content.split('</think>')[-1]
+        retry = {'why': 'the thinking ran out of its %d tokens before the answer: the answer written from it'
+                        % a.max_tokens, 'first_seconds': round(first_secs, 1), 'usage': usage2, 'finish': finish}
+        secs += first_secs
     out = {'class': cls, 'crash': a.crash, 'model': a.model, 'effort': a.effort, 'sampling': a.sampling,
            'wide': a.wide, 'max_tokens': a.max_tokens, 'schema': a.schema,
            'pictures': [os.path.basename(f) for f in pictures],
            'seconds': round(secs, 1), 'finish': finish,
            'usage': usage, 'prompt_chars': len(prompt), 'reasoning_chars': len(reasoning),
-           'tokens_per_s': timings.get('predicted_per_second')}
+           'tokens_per_s': timings.get('predicted_per_second'), 'retry': retry}
     try:
         out['answer'] = parse(content)
     except (ValueError, json.JSONDecodeError) as e:

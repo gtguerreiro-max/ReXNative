@@ -375,7 +375,16 @@ PrismML's llama.cpp build (prism-b12220, CUDA 13.3) with multi-token prediction 
 draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-draft-p-min 0.1`; 65 % of the drafts
 taken): 78 to 101 tokens a second, the same four right in 15 to 39 s, 64 s with `--wide`
 (15.6 GB of the GPU with 131072 tokens of context and a q8_0 KV cache). That is the setup to use;
-the answers still sometimes leave out a field (`--schema` holds them to the form).
+the answers still sometimes leave out a field (`--schema` holds them to the form). A busy report
+thinks longer: Forza Motorsport 4 on its track (2026-11-30: 134 glitch frames, 3,442 faults counted,
+four pictures) used all of the 16,384 tokens the profile then gave and no answer came. The profile
+now gives 32,768 (with the ~8,500 of the prompt, still within a 49k context), and when the thinking
+runs out anyway, the thinking goes back to the server as the start of the model's answer, closed,
+and the model writes the answer it leads to (`retry` in triage-llm.json); the thinking is not
+skipped, since an answer without it is a worse one. `--prompt-out <file>` writes the question (its text, the pictures, the
+answer's form) as JSON instead of asking a server, for another model to answer: the ReXNative
+Manager gives it to Claude's small model, its first pass since 1.59.0 (the local model stays an
+option there).
 
 `--images` hands the model the triage's pictures of its glitch frames (Bonsai 2.5 sees them through
 its mmproj, kept on the CPU with `--no-mmproj-offload`). A game the tools had not seen, Castle
