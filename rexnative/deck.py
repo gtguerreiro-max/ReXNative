@@ -24,6 +24,9 @@ and after SECONDS reads its log (the frame times, errors, a crash) and takes a c
 screen through the renderer (--rexnative_capture_dir), copied back beside the game's work folder
 in deck/, then closes it.
 
+While a game copies, the Deck is kept awake (see awake()): Steam would put it to sleep after
+its idle time, the copy cut halfway.
+
 The Deck's address and SSH key: --host / --key, or REXNATIVE_DECK ("deck@192.168.1.10:22")
 and REXNATIVE_DECK_KEY. Nothing of the game leaves the computer but for the Deck.
 """
@@ -132,6 +135,75 @@ def toml_merge(text, extra):
     return text
 
 
+# Steam (Game Mode) puts the Deck to sleep when nobody has touched it for its idle time (Settings >
+# Power; config.vdf's IdleSuspendACSeconds on the charger, IdleSuspendBatterySeconds on the
+# battery: 3600 and 900 s on the user's Deck), whatever the network does: a 16 GB game over Wi-Fi
+# at 15 MB/s takes 18 minutes, and on the battery the Deck would sleep before the end, ssh cut
+# (the Manager's retries then find it asleep). Steam ignores logind's locks
+# (an `idle` lock does not stop it; a `sleep` lock leaves its screen black and its input dead,
+# SteamOS issue 1881), but takes a Shift key on gamescope's displays (Steam's Xwayland :0, and :1)
+# as a hand on the Deck. So the copy's tar runs with a loop beside it that sends one a little
+# before Steam's time runs out (MARGIN s, at most a quarter of it; the first after FIRST s, so a
+# copy of a few seconds touches nothing), as the Manager's Sem PC service does for its own jobs
+# (ReXNativeManager standalone/rexdeck/power.py). Nothing outlives the copy: the loop ends with
+# tar (ended, failed, or cut off: sshd closes its input), at once when it ends normally; and when
+# no data has come for STALL s (the PC or its network gone without a word, which sshd may take
+# hours to notice while tar waits) it ends by itself, so a dead copy does not keep the Deck up.
+# Between two keys Steam dims the screen at its own time, and the power button still sleeps it.
+# On the Deck (2026-11-30, Steam's time made 40 s for the test): a key every 30 s while the copy
+# ran, none after; ssh killed on the PC mid-copy, nothing left 3 s later; ssh frozen (no data,
+# the connection up), the loop gone 180 s after the last data while tar still waited.
+AWAKE_FIRST, AWAKE_TICK, AWAKE_STALL, AWAKE_MARGIN = 5, 5, 180, 120
+_AWAKE = r'''exec 3<&0
+@CMD@ <&3 3<&- &
+t=$!
+exec 3<&-
+(
+trap 'kill $z 2>/dev/null; exit 0' TERM HUP INT
+v=$HOME/.local/share/Steam/config/config.vdf
+for f in /run/user/$(id -u)/xauth_*; do [ -e "$f" ] && export XAUTHORITY="$f"; break; done
+now=$(date +%s); first=$((now + @FIRST@)); still=$now; last=; io=
+while kill -0 $t 2>/dev/null; do
+  now=$(date +%s)
+  n=$(awk '/^[rw]char:/ {s += $2} END {print s + 0}' /proc/$t/io 2>/dev/null)
+  if [ "$n" != "$io" ]; then io=$n; still=$now
+  elif [ $((now - still)) -ge @STALL@ ]; then exit 0; fi
+  seen=; online=
+  for d in /sys/class/power_supply/*; do
+    [ "$(cat "$d/type" 2>/dev/null)" = Mains ] || continue
+    seen=1; [ "$(cat "$d/online" 2>/dev/null)" = 1 ] && online=1
+  done
+  if [ -n "$seen" ] && [ -z "$online" ]; then k=IdleSuspendBatterySeconds; s=900; else k=IdleSuspendACSeconds; s=3600; fi
+  x=$(sed -n "s/.*\"$k\"[[:space:]]*\"\([0-9][0-9]*\)\".*/\1/p" "$v" 2>/dev/null | head -n 1)
+  [ -n "$x" ] && s=$x
+  if [ "$s" -gt 0 ]; then
+    m=$((s / 4)); [ $m -gt @MARGIN@ ] && m=@MARGIN@
+    gap=$((s - m)); [ $gap -lt 20 ] && gap=20
+    if [ -z "$last" ]; then due=$first; else due=$((last + gap)); fi
+    if [ $now -ge $due ]; then
+      for d in :0 :1; do DISPLAY=$d timeout 10 xdotool key shift; done
+      last=$now
+    fi
+  fi
+  sleep @TICK@ & z=$!; wait $z
+done
+) </dev/null >/dev/null 2>&1 &
+a=$!
+wait $t; r=$?
+kill $a 2>/dev/null; wait $a
+exit $r'''
+
+
+def awake(command):
+    """The Deck's shell command that runs `command` (one reading its input: the copy's tar) and
+    keeps the Deck awake while it runs, and only then; its exit status is the command's."""
+    script = _AWAKE
+    for k, v in (('@FIRST@', AWAKE_FIRST), ('@TICK@', AWAKE_TICK), ('@STALL@', AWAKE_STALL),
+                 ('@MARGIN@', AWAKE_MARGIN), ('@CMD@', command)):
+        script = script.replace(k, str(v))
+    return script
+
+
 class Deck:
     def __init__(self, host=None, key=None):
         spec = host or os.environ.get('REXNATIVE_DECK')
@@ -223,7 +295,7 @@ class Deck:
             raise SystemExit('the Deck: %.2f GB to copy into %s and %.2f GB free there: remove '
                              'games from the Deck, or --root sd for the microSD card' % (
                                  need / 1e9, dest, int(free) / 1e9))
-        p = subprocess.Popen(self.ssh_cmd('tar -xf - -C %s' % q(dest)), stdin=subprocess.PIPE,
+        p = subprocess.Popen(self.ssh_cmd(awake('tar -xf - -C %s' % q(dest))), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         # Progress every 3 s ("copied N of M MB": the Gestor app draws its bar from these).
         done = {'bytes': 0, 'said': time.time()}

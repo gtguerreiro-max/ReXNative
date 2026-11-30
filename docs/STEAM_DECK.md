@@ -49,8 +49,13 @@ once for all), `install.sh` and `steam_shortcuts.py`.
 - A game removed from the Deck with a file `<root>/.removed/<game>` (the ReXNative Manager
   writes it when it deletes a game) is left out: a batch that sends a list of games again does
   not put back, without its shortcut, what the user removed. `--reinstall` sends it and drops the file.
+- While it copies, the Deck stays awake: Steam would put it to sleep after its idle time (15
+  minutes on the battery by default), less than a big game takes over Wi-Fi. A Shift key on
+  gamescope's displays a little before that time runs out, as a hand on the Deck, only while the
+  copy's `tar` runs: nothing is left after it ends, fails or is cut off (no inhibitor lock,
+  which Steam ignores or hangs on), and none comes once no data has arrived for 3 minutes.
 - The copy stops before it starts when the Deck's file system has no room for it. One that
-  breaks off (Wi-Fi, the Deck asleep) says how far it got and why; `deck` run again sends only
+  breaks off (Wi-Fi, the power button) says how far it got and why; `deck` run again sends only
   what is missing.
 - The Deck needs SSH with a key (`REXNATIVE_DECK` and `REXNATIVE_DECK_KEY` can stand for `--host`
   and `--key`).
