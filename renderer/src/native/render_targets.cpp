@@ -663,8 +663,17 @@ void RenderTargets::Clear(CommandStream* list, const SurfaceRegs& regs, uint32_t
     // writes them through a color_exp_bias 5 lower (draw.cpp), and a clear stores c / 32 as
     // well. Unscaled, Sega Rally Revo's velocity target, cleared to "no motion" each frame, came
     // back 32 times as far and its motion blur drew the title's logo as a trail of copies.
-    if (rt->guest_format == 4 || rt->guest_format == 5)
-      for (float& c : v.color) c *= 1.0f / 32.0f;
+    // A D3D Clear is its quad's pixel shader output, which the target's color exponent bias
+    // scales as any draw's (bits 20-25 of RB_COLOR_INFO): Forza Motorsport 4 clears its car's
+    // shadow map (k_16_16, bias 5) to 1.0, its farthest depth, which without the bias came out
+    // 32 times as near and put the whole of the map's square on the road in shadow. A resolve's
+    // clear packs the EDRAM value itself (edram_value).
+    if (rt->guest_format == 4 || rt->guest_format == 5) {
+      const int32_t bias =
+          p.edram_value ? 0 : int32_t(regs.color_info[i] << 6) >> 26;  // signed 6 bits at 20
+      const float scale = std::ldexp(1.0f, bias - 5);
+      for (float& c : v.color) c *= scale;
+    }
     Defer(list, rt, v, p.rects);
     if (edram.empty()) {
       RecordFill(*rt, {0, 0, LONG(rt->pitch), LONG(edram_rows(*rt))}, v.color);

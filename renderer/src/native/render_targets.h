@@ -205,6 +205,9 @@ struct ClearParams {
   // color reaches the other targets there as an EDRAM fill; its depth and stencil clear the
   // other depth targets on those tiles too (ClearDepthAliases).
   bool edram_alias = false;
+  // The color as RB_COLOR_CLEAR packs it for the EDRAM (a resolve's clear, UnpackClearColor),
+  // not a shader's output: the target's color exponent bias does not apply to it.
+  bool edram_value = false;
 };
 
 // One Clear / ClearF call, decoded from its arguments and the device (guest memory).

@@ -445,6 +445,12 @@ and copies the game's files out, without the console's `$SystemUpdate`.
   k_16_16_16_16 hold -32..32 over the host's snorm -1..1 (the pixel shader writes them through a
   color_exp_bias 5 lower), but their clears stored the colour unscaled: 32 times as far. The
   clears now store c / 32 as well.
+  A D3D Clear is the output of its quad's pixel shader, so the target's color exponent bias
+  scales it as it scales a draw: c * 2^(bias - 5). Sega Rally's velocity target has bias 0. Forza
+  Motorsport 4's car shadow map (k_16_16, a depth and its square, bias 5, read back through
+  exp_adjust -15) is cleared to 1.0, its farthest depth; at c / 32 the empty map read as near
+  everywhere, and the whole of its square on the road was in shadow: a dark slab beside the car
+  that moved with it. A resolve's clear (RB_COLOR_CLEAR, the EDRAM value packed) takes no bias.
 
 ## Recorded command buffers
 

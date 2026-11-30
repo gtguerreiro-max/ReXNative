@@ -1712,6 +1712,7 @@ bool Resolver::Resolve(CommandStream* list, const ResolveParams& p, Destination*
     cp.flags = ((p.clear_flags & 0x100) ? (1u << (depth ? 0 : p.source)) : 0) |
                ((p.clear_flags & 0x200) ? 0x30u : 0);
     std::memcpy(cp.color, p.clear_color, sizeof(cp.color));
+    cp.edram_value = true;
     cp.depth = p.clear_depth;
     cp.stencil = p.clear_stencil;
     cp.rects.push_back({LONG(x0), LONG(y0), LONG(x1), LONG(y1)});
