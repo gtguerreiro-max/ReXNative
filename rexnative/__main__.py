@@ -13,6 +13,7 @@ ReXGlue-recompiled Xbox 360 games.
   python -m rexnative fps-boost WORK/GAME [on|off]       Xenia canary's frame rate patch
   python -m rexnative dlc WORK/GAME SOURCE...             install downloadable content
   python -m rexnative dlc WORK... [--list]                its DLC from archive.org's collection
+  python -m rexnative content WORK/GAME... [--drop-sources]  install its install disc's packages
   python -m rexnative deck WORK/GAME... [--steam] [--try S]  copy built games to the Steam Deck
   python -m rexnative art WORK/GAME CAPTURE.png [--title T]   Steam artwork for its shortcut
   python -m rexnative survey --work DIR                   table of the prepared games
@@ -375,6 +376,20 @@ def cmd_dlc(a):
         sys.exit('DLC not fetched: ' + ', '.join(failed))
 
 
+def cmd_content(a):
+    from . import content
+    for w in a.work:
+        print('== %s' % os.path.basename(os.path.abspath(w)))
+        rec = content.update(w)
+        pk = rec.get('packages') or {}
+        print('  %d package(s) installed of %d on the install disc%s' % (
+            sum(1 for e in pk.values() if e.get('installed')), len(pk),
+            ('; ' + rec['error']) if rec.get('error') else ''))
+        if a.drop_sources:
+            freed = content.drop_sources(w)
+            print("  %.1f GB of the install disc's copies removed" % (freed / 1e9))
+
+
 def cmd_survey(a):
     from . import prepare
     print(prepare.survey(a.work))
@@ -491,6 +506,15 @@ def main(argv=None):
     s.add_argument('--keep', action='store_true',
                    help='keep the downloaded archives in <work>/<game>/dlc-download')
     s.set_defaults(fn=cmd_dlc)
+    s = sub.add_parser('content', parents=[lang_opt],
+                       help="install the packages a game's install disc carries "
+                            '(content/0000000000000000/<title id>/00000002/ in game-data) where the '
+                            'game finds them, as prepare does; again only those that changed')
+    s.add_argument('work', nargs='+', help="a game's folder in prepare's --work")
+    s.add_argument('--drop-sources', action='store_true',
+                   help="then remove the install disc's copies of the packages installed (the "
+                        'game reads the installed copy; `deck` never sends them)')
+    s.set_defaults(fn=cmd_content)
     s = sub.add_parser('deck', parents=[lang_opt],
                        help='copy built games to the Steam Deck, add them to Steam, try them')
     s.add_argument('work', nargs='+', help="a game's folder in prepare's --work (built)")

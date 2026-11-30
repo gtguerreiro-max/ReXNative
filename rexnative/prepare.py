@@ -2,7 +2,9 @@
 to its ReXNative layer, unattended:
 
   1. extract (7-Zip for archives; STFS packages with stfs.py) into <work>/<game>/game-data, each
-     part's progress logged as `    N% (X MB/s)` lines (meter.py) the Manager shows;
+     part's progress logged as `    N% (X MB/s)` lines (meter.py) the Manager shows; with
+     --title-update / --dlc, the title update and the DLC; the packages an install disc carries
+     (content.py) installed where the game finds them;
   2. ReXGlue codegen of default.xex into <work>/<game>/generated/default, again and again: each
      unresolved branch target codegen reports becomes a function hint (as the ports'
      tools/gen_manifest.py do), until it succeeds;
@@ -1373,6 +1375,21 @@ def prepare(source, work_root, rexglue, refs, run_adapt, log=print, max_rounds=4
                 status['steps']['dlc'] = {'error': str(e)}
                 log('  DLC: %s' % e)
             save()
+        # The packages an install disc carries (content.py: Grand Theft Auto V's partitions, Forza
+        # Motorsport 4's car packs), installed where the game finds them; again only when they
+        # changed. Content, not code: a failure (no free space) is recorded and the game goes on.
+        from . import content
+        try:
+            rec = content.install(work, status['steps'].get('disc_content'), log)
+            if rec:
+                status['steps']['disc_content'] = rec
+            else:
+                status['steps'].pop('disc_content', None)
+        except Exception as e:
+            status['steps']['disc_content'] = dict(status['steps'].get('disc_content') or {},
+                                                   error=str(e))
+            log('  install disc: %s' % e)
+        save()
         info = xex.read(entry_xex(os.path.join(work, 'game-data')) or os.path.join(work, 'game-data', 'default.xex'))
         lib, ver = xex.d3d_library(info)
         status['xex'] = {'title_id': info['title_id'], 'version': info['version'],

@@ -101,6 +101,23 @@ with Google in the browser, it shows the account's S3 keys) and keeps the two ke
 that ia.ini instead (`IA_ACCESS_KEY_ID` and `IA_SECRET_ACCESS_KEY` work too). Use only content
 you are entitled to.
 
+### An install disc's content
+
+Some games come with a disc of content to install before they play: Grand Theft Auto V stops at
+"requires a one-time 8GB installation" without its install disc's four packages, and Forza
+Motorsport 4's second disc carries car packs. A release keeps that disc beside the game's (a
+`Disc2` folder, say), with the packages at `content\0000000000000000\<title id>\00000002\`.
+`prepare` finds them anywhere in `game-data` and installs those of the game's title where the
+game finds them, as `dlc` installs a package (it checks the free space first, records them in
+`prepare.json` and installs again only a package that changed). For a game prepared before:
+
+```powershell
+python -m rexnative content D:\rexnative-work\<game>
+```
+
+The disc's copies stay in `game-data` (`--drop-sources` removes them once installed), and `deck`
+sends the installed copy only.
+
 ## Other commands
 
 `python -m rexnative <command> --help` gives each one's options.
@@ -112,6 +129,7 @@ you are entitled to.
 | `fps-boost <work>/<game> [on\|off]` | FPS Boost: whether Xenia canary has a patch that raises this version's frame rate, and the game's choice; the next build applies it ([NOTES.md](NOTES.md#fps-boost)) |
 | `dlc <work>/<game> <packages, folders or archives>` | its downloadable content, where the game finds it: `run/userdata/0000000000000000/<title id>/00000002` with its header files; `deck` takes it along |
 | `dlc <work>[/<game>] [--list]` | the game's (or every game's) downloadable content from the Internet Archive's Xbox 360 DLC collection, fetched and installed; `--list` downloads nothing |
+| `content <work>/<game>... [--drop-sources]` | the packages the game's install disc carries, installed as `prepare` installs them ([above](#an-install-discs-content)); `--drop-sources` then removes the disc's copies |
 | `project <work>/<game> --build` | rebuild one game; the game's own hooks in `src/game_*.cpp` are built with it. `run/rexnative-build.json` says what it was built with: the ReXNative commit (and `dirty` when `renderer/`, `rexnative/` or `sdk/` had changes not committed) and the SDK install (`sdk`, a hash of its `bin/`), so a game built before a fix can be told apart |
 | `survey --work <work>` | a table of the prepared games |
 | `deck <work>/<game>...` | built games onto a Steam Deck ([STEAM_DECK.md](STEAM_DECK.md)) |

@@ -362,6 +362,37 @@ cookies `ia configure` keeps (or S3 keys), which are never logged and go to arch
 HTTPS only (a redirect elsewhere gets none). A connection that stops keeps its part for the
 next run; one archive's failure is reported and the others go on.
 
+## An install disc's content
+
+Grand Theft Auto V (545408A7) stopped at its own alert: "requires a one-time 8GB installation on
+an Xbox 360 Hard Drive ... Please insert disc 1 to install". On the console its first disc only
+installs (about 8 GB) and the second is the one that plays. The release (`...EUR.X360-ZTM`) has
+the play disc at its root and the install disc in `Disc2/` (despite the name): `disc1.rsn`,
+`install_music.wma` and `content/0000000000000000/545408A7/00000002/545408A70000000{0..3}`, four
+read-only STFS packages of type 00000002 ("gtav - part0".."part3", 1.8-2.1 GB each), which
+`common/data/installpartitions.meta` names as the partitions the game mounts at `platform:/`.
+The installer copies them to the hard drive's `Content\0000000000000000\<title id>\00000002\`,
+where the game later looks for them as installed content.
+
+`prepare` (`rexnative/content.py`, after the title update and the DLC) finds every file at
+`content/<16 zeros>/<title id>/<type>/<name>` anywhere in `game-data` and installs those of the
+game's title as `dlc.install` installs a DLC package (extracted into
+`run/userdata/0000000000000000/<title id>/00000002/<name>/`, with `Headers/00000002/<name>.header`,
+which is how ReXGlue's content manager lists installed content). `prepare.json`'s
+`steps.disc_content` records each package's size and time; a re-prepare installs again only a
+package that changed or whose installed copy is gone, and nothing before the free space is
+checked (the packages' size plus 512 MB). Packages of another title or type are left out and
+listed (`left_out`). `deck` leaves the disc's copies out (the installed copy goes, under
+`userdata/`), removes a copy an older send left on the Deck, and on the Deck itself (`--local`,
+the Sem PC mode) links the installed content as it links `game/`. The disc's copies stay in
+`game-data` until `rexnative content <work> --drop-sources`.
+
+Survey of the work folders (2026-11-30): only type 00000002 on install discs. Grand Theft Auto V:
+4 packages, 7.8 GB. Forza Motorsport 4: `Disc2/content/0000000000000000/4d530910/00000002/`, its
+four car packs (1950-2000, 2001-2005, 2006-current, Autovista; 3 GB; a lower-case title folder),
+never installed before. Forza Motorsport 2: `Disc2/content/0000000000000000/FFED2000/FFFFFFFF/`,
+empty (another title's folder; nothing to install).
+
 ## Saves: asynchronous file IO
 
 On the console a content package's STFS driver queues every request: an overlapped `ReadFile`

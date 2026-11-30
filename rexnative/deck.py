@@ -254,20 +254,23 @@ class Deck:
                 have[parts[0]] = (int(parts[1]), int(float(parts[2])))
         return have
 
-    def _plan(self, dest, items, log):
+    def _plan(self, dest, items, log, gone=()):
         """(what the Deck has, [(local, relative, size)] to send): those the Deck has (same size
         and time) are left out, and what an older install left there that would be taken for the
         game's goes (another executable, which play.sh could start, or its deck settings; an
         older title update's files, mounted as update:; a patch file FPS Boost no longer
-        wants, which the game would apply over code built without it)."""
+        wants, which the game would apply over code built without it), and the paths in gone
+        (an install disc's packages, sent installed now)."""
         have = self.files(dest)
         wanted = {rel for _, rel in items}
+        gone = set(gone)
         from .project import COMMON_DLLS
         stale = sorted(rel for rel in have if rel not in wanted and (
             ('/' not in rel and (rel.lower().endswith(('.exe', '-deck.toml')) or
                                  rel.lower() in COMMON_DLLS)) or
             rel.startswith('title-update/') or
-            (rel.startswith('game/') and rel.lower().endswith('.patch.toml'))))
+            (rel.startswith('game/') and rel.lower().endswith('.patch.toml')) or
+            rel in gone))
         if stale:
             log('  %d files of an older install removed' % len(stale))
             for i in range(0, len(stale), 200):
@@ -279,10 +282,10 @@ class Deck:
                 todo.append((src, rel, st.st_size))
         return have, todo
 
-    def send(self, dest, items, log=print):
+    def send(self, dest, items, log=print, gone=()):
         """items: [(local path, relative path on the Deck)], copied into dest as _plan says, as
         one tar stream; returns the bytes sent."""
-        have, todo = self._plan(dest, items, log)
+        have, todo = self._plan(dest, items, log, gone)
         if not todo:
             return 0
         total = sum(t[2] for t in todo)
@@ -346,11 +349,12 @@ class LocalDeck(Deck):
     """This machine as the Deck: the tool runs on the Steam Deck itself (ReXNativeDeck). The same
     commands run in a local shell from the home folder, and the game's files are linked or copied
     into its folder instead of sent over SSH."""
-    # The game's own files (its disc or package, its title update) never change once there: they
-    # are hard links to the work folder's copy where both are on one file system, so a game the
-    # Deck prepared for itself does not take its space twice. The rest (the executable, the DLLs,
-    # the settings) is copied: a build rewrites those in place.
-    LINKED = ('game/', 'title-update/')
+    # The game's own files (its disc or package, its title update, the content installed for it:
+    # DLC, an install disc's packages) never change once there: they are hard links to the work
+    # folder's copy where both are on one file system, so a game the Deck prepared for itself does
+    # not take its space twice (an install replaces a package's folder, it never writes into it).
+    # The rest (the executable, the DLLs, the settings) is copied: a build rewrites those in place.
+    LINKED = ('game/', 'title-update/', 'userdata/0000000000000000/')
 
     def __init__(self):
         self.host, self.port, self.key = 'localhost', None, None
@@ -358,8 +362,8 @@ class LocalDeck(Deck):
     def ssh_cmd(self, command):
         return ['bash', '-c', 'cd ~ && ' + command]
 
-    def send(self, dest, items, log=print):
-        have, todo = self._plan(dest, items, log)
+    def send(self, dest, items, log=print, gone=()):
+        have, todo = self._plan(dest, items, log, gone)
         if not todo:
             return 0
         root = dest if dest.startswith('/') else os.path.join(os.path.expanduser('~'), dest)
@@ -457,7 +461,11 @@ def package(work):
                 (f.lower().endswith('.dll') or f == name + '.exe')):
             items.append((p, f))
     data = os.path.join(work, 'game-data')
-    items += walk(data, 'game/')
+    # An install disc's packages the game has installed (content.py) stay behind: the game reads
+    # the installed copy, sent with userdata/ below (Grand Theft Auto V: 7.8 GB not sent twice).
+    from . import content
+    skip = {'game/' + rel for rel in content.deck_skip(work)}
+    items += [(p, rel) for p, rel in walk(data, 'game/') if rel not in skip]
     tu = os.path.join(work, 'title-update', 'content')
     if os.path.isdir(tu):
         items += walk(tu, 'title-update/')
@@ -546,7 +554,9 @@ def install(deck, work, log=print, root=REMOTE_ROOT, reinstall=False):
     name, items = package(work)
     dest = '%s/%s' % (root, slug)
     log('%s -> %s' % (title, dest if dest.startswith('/') else '~/' + dest))
-    deck.send(dest, items, log=log)
+    # The install disc's packages an older send left there go: the installed copy replaces them.
+    from . import content
+    deck.send(dest, items, log=log, gone=['game/' + rel for rel in content.deck_skip(work)])
     # The kit's play.sh in every game installed beside this one: a change to it (2026-11-25, the
     # GPU's clock floor while a game plays) reaches the games installed before at the next install.
     out = deck.run('cd %s && for d in */; do d=${d%%/}; if [ "$d" != %s ] && [ -f "$d/play.sh" ] '
