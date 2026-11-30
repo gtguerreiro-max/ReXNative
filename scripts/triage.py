@@ -490,9 +490,11 @@ def replay_checks(snap, deck_tiles, args, report):
     per = max(1, len(rows) // loops)
     rep['frames_per_loop'] = per
     first_loop = rows[:per]
-    rep['first_time'] = {k: sum(r.get(k, 0) for r in first_loop) for k in FAULTS + ('held',)}
+    # 'partial': frames shown with draws missing, what a player sees as a flicker (a fix checked on
+    # the snapshot's own trace removes them: the ReXNative Manager's first pass).
+    rep['first_time'] = {k: sum(r.get(k, 0) for r in first_loop) for k in FAULTS + ('held', 'partial')}
     later = rows[per:]
-    rep['later'] = {k: sum(r.get(k, 0) for r in later) for k in FAULTS + ('held',)}
+    rep['later'] = {k: sum(r.get(k, 0) for r in later) for k in FAULTS + ('held', 'partial')}
     idx = loops_of(t, per)
     det = []
     for j in range(per):
@@ -535,7 +537,10 @@ def replay_checks(snap, deck_tiles, args, report):
         variants.append({'name': name, 'flags': flags, 'changes': worst[1] > 4,
                          'max': round(worst[1], 1), 'tiles_apart': worst[2],
                          'where': describe_box(worst[3]) if worst[3] else None,
-                         'first_time': {k: sum(r.get(k, 0) for r in vrows[:per]) for k in FAULTS}})
+                         'first_time': {k: sum(r.get(k, 0) for r in vrows[:per])
+                                        for k in FAULTS + ('held', 'partial')},
+                         'later': {k: sum(r.get(k, 0) for r in vrows[per:])
+                                   for k in FAULTS + ('held', 'partial')}})
     rep['variants'] = variants
     report['replay'] = rep
 

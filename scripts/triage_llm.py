@@ -253,6 +253,15 @@ false, "why": "short"}}], and let it weigh on "cause" and "confidence".
 """
 
 
+SHOT = """
+=== the snapshot's picture
+Attached first ({name}): the frame the player saw when they took the snapshot, full size. Look at it
+before the glitch frames: a fault that stays (colours plainly wrong, magenta or green surfaces, parts
+missing, garbage) is the report's subject even when the journal found no flicker, and no setting
+for a flicker fixes it. Say what you see in it in "cause".
+"""
+
+
 NOTE = """
 === the player's report
 The player wrote, in their own words (perhaps not in English): "{note}". The script above looked
@@ -364,8 +373,14 @@ def main():
         cls = json.load(open(meta_path, encoding='utf-8'))['verdict']['class'] if os.path.exists(meta_path) else 'image'
         prompt = PROMPT.format(report=report, code=code_for(cls, a.wide))
         pictures = sorted(glob.glob(os.path.join(a.snapshot, 'triage-f*.png')))[:3] if a.images else []
+        # The picture the player saw (the snapshot's f<frame>-native.png), first: a fault that stays
+        # (wrong colours, a part missing) shows there and in no glitch frame.
+        shot = sorted(glob.glob(os.path.join(a.snapshot, 'f*-native.png')))[:1] if a.images else []
         if pictures:
             prompt += PICTURES.format()
+        if shot:
+            prompt += SHOT.format(name=os.path.basename(shot[0]))
+            pictures = shot + pictures
         schema = SCHEMA if a.schema else None
     if a.note.strip():
         prompt += NOTE.format(note=' '.join(a.note.split())[:800])
