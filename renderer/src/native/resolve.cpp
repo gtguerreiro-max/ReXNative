@@ -693,15 +693,20 @@ bool DecodeResolve(const uint8_t* base, const HookArgs& args, ResolveParams* out
     if (args.tiling == TilingCall::kEnd ||
         (args.tiling == TilingCall::kInside && Load32(base, device + kDevTileCount) > 1)) {
       const uint32_t tiles = std::min(Load32(base, device + kDevTileCount), kMaxTiles);
+      bool found = false;
+      int32_t tallest = 0;
       for (uint32_t i = 0; i < tiles; ++i) {
         const uint32_t r = device + kDevTileRects + 16 * i;
-        if (p.x0 >= int32_t(Load32(base, r)) && p.y0 >= int32_t(Load32(base, r + 4)) &&
-            p.x0 < int32_t(Load32(base, r + 8)) && p.y0 < int32_t(Load32(base, r + 12))) {
+        const int32_t top = int32_t(Load32(base, r + 4)), bottom = int32_t(Load32(base, r + 12));
+        tallest = std::max(tallest, bottom - top);
+        if (!found && p.x0 >= int32_t(Load32(base, r)) && p.y0 >= top &&
+            p.x0 < int32_t(Load32(base, r + 8)) && p.y0 < bottom) {
           p.edram_x = int32_t(Load32(base, device + kDevTileOrigins + 8 * i));
           p.edram_y = int32_t(Load32(base, device + kDevTileOrigins + 8 * i + 4));
-          break;
+          found = true;
         }
       }
+      if (tiles > 1 && tallest > 0 && tallest <= 0x2000) p.tile_rows = uint16_t(tallest);
     }
   }
   CheckAgainstShadow(base, device, p);
@@ -1671,6 +1676,17 @@ bool Resolver::Resolve(CommandStream* list, const ResolveParams& p, Destination*
     const uint32_t rows = uint32_t(y1 - p.edram_y);
     if (!rt->edram_rows || rt->edram_rows < rows) rt->edram_rows = rows;
   }
+  // From the first tile's resolve on, when the D3D's tiling says how tall its tiles are: the
+  // copy below reads the target (SyncEdram), and the fills other surfaces' clears left in the
+  // EDRAM reach only the rows a tile has there. Grand Theft Auto V resolves its G-buffer tile by
+  // tile, the first tile of all four targets before the second: the resolve clear of the third
+  // target's first tile (base 1536) landed in the rows of the fourth's second tile (base 1152,
+  // rows 384-720 of the 720 the host holds) as the fourth's first tile was read, its second tile
+  // resolved black, and the sun's light, which reads it, left the lower half of the screen dark
+  // below row 384.
+  if (p.tile_rows && p.tile_rows < rt->height && uint32_t(y1 - y0) <= p.tile_rows &&
+      (!rt->edram_rows || rt->edram_rows < p.tile_rows))
+    rt->edram_rows = p.tile_rows;
   const int32_t dx = p.dest_x + (x0 - p.x0), dy = p.dest_y + (y0 - p.y0);
   const int32_t copy_x1 = std::min<int32_t>(x1, x0 + int32_t(p.dest_width) - dx);
   const int32_t copy_y1 = std::min<int32_t>(y1, y0 + int32_t(p.dest_height) - dy);

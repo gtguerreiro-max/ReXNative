@@ -240,6 +240,20 @@ Found from the draw log (the restore's rectangle ended at 0.3555 of the height, 
 snapshot of the depth after it (rows 256-720 at 0) and a push-buffer trace (the clear's three
 bin-masked quads before EndTiling).
 
+A surface of the tiling holds only its tallest tile's rows in the EDRAM
+(`RenderTarget::edram_rows`); the host target holds every tile, so the rows below are not
+EDRAM that another surface's clear can reach. That was known from BeginTiling's clear and from a
+later tile's resolve. Grand Theft Auto V clears inside its tiling itself and resolves its
+four-target G-buffer (two tiles, 384 and 336 rows) tile by tile: the first tile of every target,
+then the second. The resolve clear of the third target's first tile (base 1536) was an EDRAM
+fill over the rows the fourth target (base 1152) holds its second tile in (384-720 of the host
+target), applied when the fourth's first tile was read; its second tile resolved black and the
+sun's light, which reads it, left the screen dark below row 384 (`rdoc.ps1 history` in the
+light's tile pass, then the draw log's `edram fill ... applied to base 1152 rows 384-768`). A
+resolve made under the tiling now carries the tallest tile's rows (`ResolveParams::tile_rows`,
+from the D3D's tile rectangles, in what was the struct's padding: traces keep their size) and
+sets the target's `edram_rows` from the first tile on, before the copy reads it.
+
 ## Fibers
 
 Double Dragon Neon and Dungeons & Dragons: Chronicles of Mystara use XAPI fibers. Their five fiber
@@ -436,6 +450,22 @@ and copies the game's files out, without the console's `$SystemUpdate`.
   `k_8_8_8_8_GAMMA` target the renderer wrote linear, half as bright. Gamma targets are now in
   the console's gamma (`--rexnative_gamma_targets`); a draw that blends into one goes through an
   sRGB view, so it blends in linear color as the console does.
+- **Shader constants the game writes into the push buffer.** Grand Theft Auto V (D3D 2.0.21250,
+  no DrawVerticesUP) had its BeginIndexedVertices and DrawIndexedVerticesUP found by position
+  between BeginVertices and DrawVertices, and the pair found was BeginShaderConstantF4 (823BDB28:
+  `ori ...,22016`, a SET_SHADER_CONSTANTS header, 0xC0005600) and the push-buffer reserve it
+  calls (823BDBB8). The game gets a pointer into the push buffer from it and writes the constants
+  there after it returns: every skinned mesh's 144 bone vectors (c64 on). Hooked as draws, the
+  call's packets were walked by no one (its exit moved the gap walk's cursor past them), the
+  bones stayed 0 in the tracker, and the characters came out as flat walls, pillars and spikes
+  across the screen (their faces' textures stretched over them); each call also counted as a
+  draw whose state failed (166 a frame). A push-buffer trace (`live.ps1 trace`) showed the
+  packet (`C2405600 00004100` after the hooked call). BeginIndexedVertices is now only a function
+  that builds a draw packet's header itself (`adapt.writes_draw_packet`), which found Grand Theft
+  Auto V's real one (823C1088, alone): its 125 draws a frame into the radar's 512x512 target
+  (the map, indices in the push buffer) had gone unseen, and the radar was an empty box. Every
+  other layer found by position keeps what it had (checked on the 15 other prepared games that have one).
+  A game's layer gets this only when it is made again (`rexnative adapt ... --out <work>/layer`).
 - **Predicated tiles.** Double Dragon Neon's scene is four predicated tiles side by side, 480 x
   1080 each of 1920 x 1080, so host targets are as wide as the tiles reach, not the EDRAM pitch.
 - **Resolve's level is never a pointer.** Fable II's Resolve mapping, voted from the reference

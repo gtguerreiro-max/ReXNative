@@ -556,6 +556,22 @@ def create_device_arity(T, funcs):
                      'device seen instead' % a)
 
 
+# The low half of a PM4 type-3 header that draws: DRAW_INDX (0x22) or DRAW_INDX_2 (0x36), the
+# predicate bit 0 either way. BeginIndexedVertices builds one (`ori r11,r11,8705`, 0xC0032201 in
+# Burnout Crash's D3D).
+DRAW_HEADER_LOW = {0x2200, 0x2201, 0x3600, 0x3601}
+IMMEDIATE = re.compile(r'^(?:ori|li|addi|lis|oris) r\d+,(?:r\d+,)?(-?\d+|0x[0-9a-f]+)$')
+
+
+def writes_draw_packet(T, f):
+    """Whether the function builds a draw packet's header itself (DRAW_HEADER_LOW)."""
+    for _, t in T[f]:
+        m = IMMEDIATE.match(t)
+        if m and (int(m.group(1), 0) & 0xFFFF) in DRAW_HEADER_LOW:
+            return True
+    return False
+
+
 def indexed_up(T, funcs):
     """BeginIndexedVertices and DrawIndexedVerticesUP, when no reference has them (the linker
     drops them from games that never draw with user-pointer indices, as From Dust and PGR4).
@@ -565,7 +581,15 @@ def indexed_up(T, funcs):
     reserves its space through MakeSpace. Calls may go through trampolines (Jet Set Radio, Super
     Meat Boy). A game may keep BeginIndexedVertices alone (Bionic Commando Rearmed): then the
     only function between them that calls MakeSpace and tests bit 2 of its index format (r8,
-    32-bit indices)."""
+    32-bit indices).
+    Either way BeginIndexedVertices writes a draw packet's header (writes_draw_packet). Without
+    DrawVerticesUP the range runs from BeginVertices and holds more of the library: in Grand Theft
+    Auto V (D3D 2.0.21250) the pair found was BeginShaderConstantF4 (823BDB28: a
+    SET_SHADER_CONSTANTS header, 0xC0005600, the game writing the constants after it returns) and
+    the push-buffer reserve it calls (823BDBB8). Hooked as draws, every skinned mesh's bones (c64
+    on, 144 vectors a call) were written past the walk of the push buffer's gaps and never reached
+    the renderer: the characters came out as untextured walls and spikes across the screen, and
+    each call counted a failed draw (166 a frame)."""
     rows = [funcs[n] for n in ('BeginIndexedVertices', 'DrawIndexedVerticesUP')]
     if any(r['address'] for r in rows):
         return
@@ -584,7 +608,7 @@ def indexed_up(T, funcs):
     def callees(f):
         return {abi.trampoline(T, c) or c for _, c, kind in T.calls.get(f, ()) if kind == 'bl'}
 
-    makes_space = [f for f in between if space in callees(f)]
+    makes_space = [f for f in between if space in callees(f) and writes_draw_packet(T, f)]
     found = []
     for y in between:
         inner = {c for c in callees(y) if c in between and c != y}

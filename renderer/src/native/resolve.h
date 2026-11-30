@@ -38,6 +38,7 @@
 
 #include "native/sdk.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -111,7 +112,14 @@ struct ResolveParams {
   // below the rectangle's origin (a stack of shadow cascades in one texture). Resolver::Resolve
   // writes such a copy into the image whose memory holds that address.
   bool from_registers = false;
+  // Under the D3D's predicated tiling (its tile count above 1): the rows of its tallest tile,
+  // each tile rendered at the EDRAM base, so all a surface of the tiling holds in the EDRAM
+  // (RenderTarget::edram_rows). 0 otherwise. In what was the struct's tail padding: frame traces
+  // keep their size, and the older ones read 0 here.
+  uint16_t tile_rows = 0;
 };
+static_assert(sizeof(ResolveParams) == offsetof(ResolveParams, tile_rows) + sizeof(uint16_t),
+              "tile_rows lies in the old tail padding (frame traces store the struct whole)");
 
 // The registers a resolve reads, as the GPU has them at the resolve's draw packet (and those a
 // clear quad's draw packet needs: DecodeRegisterClear).
