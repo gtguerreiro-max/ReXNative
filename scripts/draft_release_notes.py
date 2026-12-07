@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -108,10 +109,22 @@ def ask(url, model, prompt, timeout, thinking=True):
             'temperature': 0.6 if thinking else 0.3, 'top_p': 0.95, 'max_tokens': 32768,
             'chat_template_kwargs': {'enable_thinking': thinking,
                                      'reasoning_effort': 'high' if thinking else 'none'}}
-    req = urllib.request.Request(url.rstrip('/') + '/chat/completions', data=json.dumps(body).encode(),
-                                 headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        d = json.load(r)
+
+    def post():
+        req = urllib.request.Request(url.rstrip('/') + '/chat/completions', data=json.dumps(body).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    try:
+        d = post()
+    except urllib.error.HTTPError as e:
+        # Qwen4's template takes the efforts xhigh, high, low and off, and refuses Inkling's "none" (an
+        # error 500 from the template): enable_thinking alone then says it.
+        text = e.read().decode('utf-8', 'replace').lower()
+        if 'reasoning effort' not in text and 'thinking settings' not in text:
+            raise
+        body['chat_template_kwargs'] = {'enable_thinking': thinking}
+        d = post()
     c = d['choices'][0]
     if not (c['message'].get('content') or '').strip() and c.get('finish_reason') == 'length':
         raise ValueError('the answer ran out of tokens before any text (thinking too long)')

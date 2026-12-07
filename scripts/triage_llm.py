@@ -94,6 +94,12 @@ PROFILES = {
     # the prompt it still fits a 49k context).
     'bonsai': {'sampling': 'temperature=1.0,top_p=0.95,top_k=20,min_p=0.0,presence_penalty=0.0',
                'effort': 'medium', 'max_tokens': 32768},
+    # Qwen4 35B-A3B (Unsloth's UD-IQ4_XS with its mmproj, on llama.cpp; a 3B-active MoE, its experts
+    # partly on the CPU: ~33 tokens a second on a 16 GB GPU, the pictures read on the CPU): thinks by
+    # default; its template takes reasoning_effort xhigh, high (its default), low or off, and refuses
+    # any other (none, medium: an error from the template); the thinking sampling of its card.
+    'qwen4': {'sampling': 'temperature=1.0,top_p=0.95,top_k=20,min_p=0.0,presence_penalty=0.0',
+              'effort': 'low', 'max_tokens': 32768},
 }
 
 PROMPT = """You help debug ReXNative, a native Direct3D 12 renderer for Xbox 360 games recompiled
@@ -337,7 +343,7 @@ def main():
                     help='the model\'s card settings (default: the one named like --model, else '
                          'inkling)')
     ap.add_argument('--effort', help='reasoning effort (Inkling: none, minimal, low, medium, high, '
-                    'xhigh, max, or 0.0-0.99; Bonsai: medium or xhigh)')
+                    'xhigh, max, or 0.0-0.99; Bonsai: medium or xhigh; Qwen4: low, high, xhigh)')
     ap.add_argument('--sampling', help='the request\'s sampling, k=v,... (default: the profile\'s)')
     ap.add_argument('--wide', action='store_true',
                     help='more of the code (the whole draw path; ~40k tokens): for a model with '

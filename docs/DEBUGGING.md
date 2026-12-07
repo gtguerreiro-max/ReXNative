@@ -386,6 +386,24 @@ answer's form) as JSON instead of asking a server, for another model to answer: 
 Manager gives it to Claude's small model, its first pass since 1.59.0 (the local model stays an
 option there).
 
+Qwen4 35B-A3B (2026-12-07; Unsloth's UD-IQ4_XS with its mmproj, the pictures read on the CPU,
+llama.cpp b12977 with 25 layers of experts on the CPU of a 16 GB GPU; the script's `qwen4` profile:
+`reasoning_effort` low, temperature 1, top-p 0.95, top-k 20; `--images --schema` and the player's
+words, as the Manager asks) on eleven questions, each also put to Claude Haiku: the eight cases
+above (Geometry Wars 3, Limbo twice, Blur, Castle Crashers four times) and three Forza Motorsport 4
+reports with a known outcome. All right but one half, at 30 to 37 tokens a second: the eight in 48
+to 191 s (Geometry Wars 3's skipped draw with its frames, shaders and `pipeline_hold_min`, as a
+setting to try, where Haiku said nothing to fix); Forza's career menu in 154 s, the snapshot's
+steady magenta and green car as the fault and code to change (Bonsai had read a pipeline flicker
+there and its setting closed the report); Forza's track (134 glitch frames, where Bonsai thought
+16,384 tokens and gave no answer) in 646 s and 20,856 tokens, the flicker as pipelines compiling
+and the picture's hard dark wedge beside the car as a separate steady fault, which it was (a shadow
+map's clear, af0267b); a second track snapshot, where that wedge is faint, the flicker only. Haiku
+gave the same answers in 12 to 70 s, for $0.004 to $0.017 each. At `reasoning_effort` high the
+career menu took 1,119 s (23,650 tokens) for the same answer. Its template takes the efforts
+xhigh, high, low and off and refuses the others (none, medium) with an error; no thinking is
+`enable_thinking` false (draft_release_notes.py falls back to it).
+
 `--images` hands the model the triage's pictures of its glitch frames (Bonsai 2.5 sees them through
 its mmproj, kept on the CPU with `--no-mmproj-offload`). A game the tools had not seen, Castle
 Crashers (2026-11-28, a first run without its pipeline cache, a snapshot in the menus and one in
